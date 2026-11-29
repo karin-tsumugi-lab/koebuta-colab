@@ -319,7 +319,14 @@ def _add_subtle_early_reflections(
                 out_r[i] += er_src[i - d] * g
 
 
-def apply_binaural_spatial(left: array, right: array, sr: int, position: str | dict | None) -> tuple[array, array]:
+def apply_binaural_spatial(
+    left: array,
+    right: array,
+    sr: int,
+    position: str | dict | None,
+    *,
+    micro_phase: float = 0.0,
+) -> tuple[array, array]:
     """Render mono/stereo audio into binaural ASMR space using ITD, equal-power ILD, 1-pole head shadow, and proximity EQ."""
     cfg = parse_spatial_spec(position)
     if cfg is None or _is_noop_spatial(cfg):
@@ -442,8 +449,8 @@ def apply_binaural_spatial(left: array, right: array, sr: int, position: str | d
             pan0 = pan_start + (pan_end - pan_start) * t0
             pan1 = pan_start + (pan_end - pan_start) * t1
         else:
-            pan0 = max(-1.0, min(1.0, pan_start + micro_motion_amp * math.sin(micro_w * b0)))
-            pan1 = max(-1.0, min(1.0, pan_start + micro_motion_amp * math.sin(micro_w * min(n - 1, b1))))
+            pan0 = max(-1.0, min(1.0, pan_start + micro_motion_amp * math.sin(micro_w * b0 + micro_phase)))
+            pan1 = max(-1.0, min(1.0, pan_start + micro_motion_amp * math.sin(micro_w * min(n - 1, b1) + micro_phase)))
         d_pan = (pan1 - pan0) / max(1, b1 - b0)
 
         pan_mid = 0.5 * (pan0 + pan1)
@@ -852,6 +859,12 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
     sr = int(plan.get('sample_rate', TARGET_SAMPLE_RATE))
     target_tts_rms = float(plan.get('target_tts_rms_db', -18.0))
     explicit_tts_gain = plan.get('tts_gain_db')
+    sim_tts_atten_db = _coerce_finite_float(
+        plan.get('simultaneous_tts_atten_db', -2.0),
+        'simultaneous_tts_atten_db',
+    )
+    if sim_tts_atten_db > 0.0:
+        raise ValueError(f'simultaneous_tts_atten_db は 0.0 以下で指定してください: {sim_tts_atten_db}')
     utterances = plan.get('utterances', [])
     if not utterances:
         raise ValueError('utterances が空です')
@@ -888,28 +901,67 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
         tts_gain_db = float(explicit_tts_gain) if explicit_tts_gain is not None else round(target_tts_rms - avg_tts_rms, 2)
         tts_gain_lin = db_to_lin(tts_gain_db)
 
-        # 2. Build main timeline (utterances + inserted SEs + pauses) and record utterance spans
-        timeline_items: list[tuple[str, str, int, int, array | None, array | None]] = []
+        # 2. Build main timeline (utterances + inserted SEs + pauses/overlaps) and record utterance spans
+        timeline_items: list[tuple[str, str, int, int, array | None, array | None, float]] = []
         cursor = max(0, int(sr * int(plan.get('leading_pause_ms', 0)) / 1000))
+        sequential_frontier = cursor
+        max_audio_end = cursor
         utt_spans: dict[str, tuple[int, int]] = {}
         speech_regions: list[tuple[int, int]] = []
         se_reports = []
         utt_positions: dict[str, str | dict] = {}
+        overlap_reports: list[dict[str, object]] = []
 
         for idx, (u, l_arr, r_arr, _, _) in enumerate(loaded_utts):
             uid = u['id']
+            u_gain_offset_db = (
+                _coerce_finite_float(u['gain_offset_db'], f'{uid}.gain_offset_db')
+                if 'gain_offset_db' in u
+                else 0.0
+            )
+            u_gain_lin = tts_gain_lin * db_to_lin(u_gain_offset_db)
+
+            sync_id = u.get('sync_with_id')
+            offset_ms = (
+                _coerce_finite_float(u['start_offset_ms'], f'{uid}.start_offset_ms')
+                if 'start_offset_ms' in u
+                else 0.0
+            )
+            offset_frames = int(round(sr * offset_ms / 1000.0))
+            if sync_id is not None:
+                if not isinstance(sync_id, str) or sync_id not in utt_spans:
+                    raise ValueError(
+                        f'発話 {uid} の sync_with_id が見つかりません（先に定義された発話IDを指定してください）: {sync_id!r}'
+                    )
+                start_frame = utt_spans[sync_id][0] + offset_frames
+            else:
+                start_frame = cursor + offset_frames
+            if start_frame < 0:
+                raise ValueError(f'発話 {uid} の開始位置が 0 秒未満になります（start_offset_ms={offset_ms}）')
+
             pos_spec = u.get('position') if 'position' in u else u.get('spatial')
             if pos_spec is not None:
                 parsed_pos = parse_spatial_spec(pos_spec)
                 utt_positions[uid] = pos_spec
                 if not dry_run and parsed_pos is not None:
-                    l_arr, r_arr = apply_binaural_spatial(l_arr, r_arr, sr, parsed_pos)
-            start_frame = cursor
-            end_frame = cursor + len(l_arr)
+                    # Golden-angle phase offset per utterance prevents lockstep swaying when whispers overlap
+                    phase = (idx * 2.399963229728653) % (2.0 * math.pi)
+                    l_arr, r_arr = apply_binaural_spatial(l_arr, r_arr, sr, parsed_pos, micro_phase=phase)
+
+            end_frame = start_frame + len(l_arr)
+            for prev_id, (p_st, p_en) in utt_spans.items():
+                if start_frame < p_en and end_frame > p_st:
+                    overlap_reports.append({
+                        'id': uid,
+                        'overlaps_with': prev_id,
+                        'start_seconds': round(start_frame / sr, 3),
+                        'end_seconds': round(end_frame / sr, 3),
+                    })
             utt_spans[uid] = (start_frame, end_frame)
             speech_regions.append((start_frame, end_frame))
-            timeline_items.append(('tts', uid, start_frame, end_frame, l_arr, r_arr))
-            cursor = end_frame
+            timeline_items.append(('tts', uid, start_frame, end_frame, l_arr, r_arr, u_gain_lin))
+            max_audio_end = max(max_audio_end, end_frame)
+            local_cursor = end_frame
 
             inserts = u.get('insert_after') or []
             if inserts:
@@ -942,11 +994,12 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
                         if parsed_se_pos is not None:
                             se_l, se_r = apply_binaural_spatial(se_l, se_r, sr, parsed_se_pos)
 
-                    cursor += max(0, int(sr * pre_ms / 1000))
-                    se_start = cursor
-                    se_end = cursor + len(se_l)
-                    timeline_items.append(('se', ins['wav'], se_start, se_end, se_l, se_r))
-                    cursor = se_end + max(0, int(sr * post_ms / 1000))
+                    local_cursor += max(0, int(sr * pre_ms / 1000))
+                    se_start = local_cursor
+                    se_end = local_cursor + len(se_l)
+                    timeline_items.append(('se', ins['wav'], se_start, se_end, se_l, se_r, 1.0))
+                    local_cursor = se_end + max(0, int(sr * post_ms / 1000))
+                    max_audio_end = max(max_audio_end, local_cursor)
                     se_entry = {
                         'type': 'insert_after',
                         'after_id': uid,
@@ -961,12 +1014,23 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
                     if se_pos is not None:
                         se_entry['position'] = se_pos
                     se_reports.append(se_entry)
+                if idx < len(loaded_utts) - 1:
+                    sequential_frontier = max(sequential_frontier, local_cursor)
+                    cursor = sequential_frontier
             else:
                 if idx < len(loaded_utts) - 1:
-                    cursor += max(0, int(sr * int(u.get('pause_after_ms', 280)) / 1000))
+                    pause_ms = _coerce_finite_float(u.get('pause_after_ms', 280), f'{uid}.pause_after_ms')
+                    pause_frames = int(round(sr * pause_ms / 1000.0))
+                    next_pos = local_cursor + pause_frames
+                    if next_pos < 0:
+                        raise ValueError(f'発話 {uid} の pause_after_ms により次の開始位置が 0 秒未満になります: {pause_ms}ms')
+                    if pause_frames < 0:
+                        cursor = next_pos
+                    else:
+                        sequential_frontier = max(sequential_frontier, next_pos)
+                        cursor = sequential_frontier
 
-        cursor += max(0, int(sr * int(plan.get('trailing_pause_ms', 0)) / 1000))
-        total_frames = cursor
+        total_frames = max_audio_end + max(0, int(sr * int(plan.get('trailing_pause_ms', 0)) / 1000))
 
         # 3. Prepare overlays (ambience / background tracks)
         overlay_tracks = []
@@ -1025,23 +1089,66 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
         }
         if utt_positions:
             report['utterance_positions'] = utt_positions
+        if overlap_reports:
+            report['utterance_overlaps'] = overlap_reports
+            report['simultaneous_tts_atten_db'] = sim_tts_atten_db
         if dry_run:
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
 
         assert out_path is not None
 
-        # 4. Render master stereo float32 buffer
+        # 4. Render master stereo float32 buffer (TTS first, apply simultaneous-speech headroom if overlapping, then SE/overlays)
         mix_l = array('f', [0.0]) * total_frames
         mix_r = array('f', [0.0]) * total_frames
 
-        for kind, _, st, en, l_arr, r_arr in timeline_items:
-            if l_arr is None or r_arr is None:
+        for kind, _, st, en, l_arr, r_arr, item_g in timeline_items:
+            if kind != 'tts' or l_arr is None or r_arr is None:
                 continue
-            g = tts_gain_lin if kind == 'tts' else 1.0
             for i in range(en - st):
-                mix_l[st + i] += l_arr[i] * g
-                mix_r[st + i] += r_arr[i] * g
+                mix_l[st + i] += l_arr[i] * item_g
+                mix_r[st + i] += r_arr[i] * item_g
+
+        if overlap_reports and sim_tts_atten_db < -0.05 and total_frames > 0:
+            step = max(1, sr // 100)  # 10ms block
+            n_blocks = (total_frames + step - 1) // step + 1
+            counts = [0] * n_blocks
+            for sp_a, sp_b in speech_regions:
+                if sp_a < sp_b:
+                    ba = sp_a // step
+                    bb = min(n_blocks - 1, (sp_b - 1) // step)
+                    for bi in range(ba, bb + 1):
+                        counts[bi] += 1
+            sim_env = [1.0] * (n_blocks + 1)
+            cur = 1.0
+            for bi in range(n_blocks):
+                c = counts[bi]
+                target = db_to_lin(sim_tts_atten_db * math.log2(c)) if c >= 2 else 1.0
+                alpha = 0.25 if target < cur else 0.10
+                cur = cur + (target - cur) * alpha
+                sim_env[bi] = cur
+            sim_env[n_blocks] = cur
+            inv_step = 1.0 / step
+            for bi in range(n_blocks):
+                g0 = sim_env[bi]
+                g1 = sim_env[bi + 1]
+                if abs(g0 - 1.0) < 1e-4 and abs(g1 - 1.0) < 1e-4:
+                    continue
+                b_start = bi * step
+                b_end = min(total_frames, b_start + step)
+                dg = (g1 - g0) * inv_step
+                g = g0
+                for idx_f in range(b_start, b_end):
+                    mix_l[idx_f] *= g
+                    mix_r[idx_f] *= g
+                    g += dg
+
+        for kind, _, st, en, l_arr, r_arr, item_g in timeline_items:
+            if kind == 'tts' or l_arr is None or r_arr is None:
+                continue
+            for i in range(en - st):
+                mix_l[st + i] += l_arr[i] * item_g
+                mix_r[st + i] += r_arr[i] * item_g
 
         # Build smooth ducking envelope (1.0 during silence, duck_lin during speech)
         for ov, ov_start, ov_end, ov_l, ov_r, gain_db, duck_db in overlay_tracks:

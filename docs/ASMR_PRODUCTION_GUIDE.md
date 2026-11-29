@@ -177,3 +177,54 @@ python3 audio_mix/irodori_mix.py \
   --plan works/my_asmr/mix_plan.json \
   --out works/my_asmr/result_asmr.wav
 ```
+
+---
+
+## 5. 2人同時・時間差の耳元囁き（ツインASMR）の作り方
+
+左右の耳から2人のキャラクターが同時（または少し時間差をつけて）囁きかけるツインASMR構成も、`mix_plan.json` 単体で組むことができます。
+
+### 脚本・演出上の3つのコツ
+1. **出だしを `200〜500 ms` ずらす（スタッガー配置）**  
+   全く異なる文章を `0 ms` 差で同時に喋らせると、聴き手の言語認識が飽和して聞き取れなくなります。「左が話し始めた `300 ms` 後に右が短い相槌や囁きを重ねる」、あるいは完全同時（`0 ms`）は「おやすみなさい」等の**同じ言葉のユニゾン**に絞るのが定石です。
+2. **声質のコントラストをつける**  
+   似た声質の2人が左右で同時に囁くと、脳内で「中央の1人」に融合しやすくなります。声の高さ・話す速度・吐息量に明確な差をつけます。
+3. **同時発話時の音量膨張・揺らぎ同期は自動ケアされる**  
+   発話同士が時間的に重なった区間では、`irodori_mix.py` が自動的に **`simultaneous_tts_atten_db`（既定 `-2.0 dB`）** の滑らかな音量緩和を掛けて中央の濁り・クリップを防ぎ、さらに呼吸レベルの微小揺らぎ（`micro_motion`）の位相も発話ごとに自動でずらします。
+
+### `mix_plan.json` での同時・オーバーラップ指定例
+
+先行する発話の開始位置を基準にする **`"sync_with_id"` ＋ `"start_offset_ms"`** を使うと、先行発話の正確な秒数を測らなくても直感的に重ねられます（語尾に少し食い込ませたいだけの場合は、先行発話の `"pause_after_ms"` に `-300` のような負のミリ秒を指定することも可能です）。
+
+```json
+{
+  "target_tts_rms_db": -21.0,
+  "simultaneous_tts_atten_db": -2.0,
+  "utterances": [
+    {
+      "id": "t0030",
+      "file": "audio/t0030_alice.wav",
+      "position": "left_close",
+      "pause_after_ms": 900
+    },
+    {
+      "id": "t0040",
+      "file": "audio/t0040_sister.wav",
+      "position": "right_close",
+      "sync_with_id": "t0030",
+      "start_offset_ms": 350,
+      "gain_offset_db": -0.5,
+      "pause_after_ms": 900
+    },
+    {
+      "id": "t0050",
+      "file": "audio/t0050_next.wav",
+      "position": "center",
+      "pause_after_ms": 800
+    }
+  ]
+}
+```
+
+- `t0040` が `t0030` より先に言い終わった場合でも、次の通常発話 `t0050` は **`t0030` と `t0040` の両方が話し終えてポーズを経過した後**から安全に開始されます。
+- `--dry-run` を実行すると、`utterance_overlaps` に重なっている発話ペアと秒数区間が出力されるため、書き出し前にタイミングを確認できます。

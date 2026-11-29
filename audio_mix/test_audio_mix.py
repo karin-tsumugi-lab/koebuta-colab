@@ -337,6 +337,70 @@ class AudioMixTests(unittest.TestCase):
         self.assertLess(max_step_l, 0.30)
         self.assertLess(max_step_r, 0.30)
 
+    def test_twin_simultaneous_whispers_sync_frontier_and_headroom(self):
+        sr = 48000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Left speaker: 0.8s @ 400Hz; Right speaker: 0.3s @ 900Hz synced +100ms; Next speaker: 0.2s @ 600Hz
+            (root / 'left.wav').write_bytes(make_pcm16_wav_bytes(sr, 1, 0.8, 400.0, 0.5))
+            (root / 'right.wav').write_bytes(make_pcm16_wav_bytes(sr, 1, 0.3, 900.0, 0.5))
+            (root / 'next.wav').write_bytes(make_pcm16_wav_bytes(sr, 1, 0.2, 600.0, 0.5))
+
+            plan_path = root / 'twin_plan.json'
+            plan_path.write_text(json.dumps({
+                'target_tts_rms_db': -18.0,
+                'simultaneous_tts_atten_db': -2.0,
+                'utterances': [
+                    {'id': 'u_left', 'file': 'left.wav', 'position': 'left_close', 'pause_after_ms': 200},
+                    {
+                        'id': 'u_right',
+                        'file': 'right.wav',
+                        'position': 'right_close',
+                        'sync_with_id': 'u_left',
+                        'start_offset_ms': 100,
+                        'pause_after_ms': 200,
+                    },
+                    {'id': 'u_next', 'file': 'next.wav', 'position': 'center', 'pause_after_ms': 0},
+                ],
+            }), encoding='utf-8')
+
+            # 1. Dry-run reports overlap and preserves frontier: max(0.8+0.2, 0.1+0.3+0.2) + 0.2 = 1.2s
+            dry_buf = io.StringIO()
+            with redirect_stdout(dry_buf):
+                self.assertEqual(amix.run_mix(plan_path, None, dry_run=True), 0)
+            dry_rep = json.loads(dry_buf.getvalue())
+            self.assertAlmostEqual(dry_rep['total_duration_seconds'], 1.2, delta=0.01)
+            self.assertEqual(len(dry_rep['utterance_overlaps']), 1)
+            self.assertEqual(dry_rep['utterance_overlaps'][0]['id'], 'u_right')
+            self.assertEqual(dry_rep['utterance_overlaps'][0]['overlaps_with'], 'u_left')
+
+            # 2. Full render succeeds and places active signal in both L and R during overlap [0.15s..0.35s]
+            out_wav = root / 'twin_out.wav'
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(amix.run_mix(plan_path, out_wav, dry_run=False), 0)
+            _, _, out_l, out_r, _ = amix.read_wav_file(out_wav)
+            ov_slice = slice(int(sr * 0.15), int(sr * 0.35))
+            solo_slice = slice(int(sr * 0.55), int(sr * 0.75))
+            rms_ov_l = math.sqrt(sum(v * v for v in out_l[ov_slice]) / (ov_slice.stop - ov_slice.start))
+            rms_ov_r = math.sqrt(sum(v * v for v in out_r[ov_slice]) / (ov_slice.stop - ov_slice.start))
+            rms_solo_l = math.sqrt(sum(v * v for v in out_l[solo_slice]) / (solo_slice.stop - solo_slice.start))
+            rms_solo_r = math.sqrt(sum(v * v for v in out_r[solo_slice]) / (solo_slice.stop - solo_slice.start))
+            # During overlap both ears are loud; during left solo (after right ended), left >> right
+            self.assertGreater(rms_ov_l, 0.08)
+            self.assertGreater(rms_ov_r, 0.08)
+            self.assertGreater(rms_solo_l, rms_solo_r * 2.2)
+
+            # 3. Invalid sync_with_id (forward or unknown reference) is rejected cleanly
+            bad_sync = root / 'bad_sync.json'
+            bad_sync.write_text(json.dumps({
+                'utterances': [
+                    {'id': 'u1', 'file': 'left.wav', 'sync_with_id': 'u2'},
+                    {'id': 'u2', 'file': 'right.wav'},
+                ],
+            }), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                amix.run_mix(bad_sync, None, dry_run=True)
+
 
 if __name__ == '__main__':
     unittest.main()
