@@ -10,7 +10,6 @@ Safety & recovery guarantees:
 from __future__ import annotations
 
 import gzip
-import importlib.metadata
 import json
 import os
 import platform
@@ -375,6 +374,8 @@ class _OfficialSglangServer:
 
     def __init__(self, model_id: str, job_dir: Path, seed: int, eo: dict, quant: str | None = None):
         self.model_id = model_id
+        self.job_dir = job_dir
+        self.venv_dir = job_dir / ".venv-sgl"
         self.log_path = job_dir / "sgl_omni_serve.log"
         self.seed = seed
         self.eo = eo
@@ -384,20 +385,67 @@ class _OfficialSglangServer:
         self._log_fh: IO[str] | None = None
 
     def _ensure_installed(self, deadline: float) -> str:
-        exe = shutil.which("sgl-omni")
-        if exe:
-            return exe
+        exe = self.venv_dir / "bin" / "sgl-omni"
+        if exe.is_file():
+            return str(exe)
         pip_spec = str(self.eo.get("sglang_pip_spec") or DEFAULT_SGLANG_PIP_SPEC).strip()
         print(f"PROGRESS Installing {pip_spec} for official Drama-3 backend...", flush=True)
+        # sglang-omni (every published version) requires Python <3.13, while
+        # the Colab host interpreter is Python 3.13, so installing into the
+        # host fails with "No matching distribution found". Follow the
+        # upstream install pattern instead: a uv-managed Python 3.12 venv,
+        # and launch sgl-omni from that venv by absolute path.
+        uv = shutil.which("uv")
+        if not uv:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--", "uv"],
+                check=True,
+                timeout=_remaining_sec(deadline, 300.0),
+            )
+            uv = shutil.which("uv")
+        if not uv:
+            raise RuntimeError("uv のインストール後に実行ファイルが見つかりません")
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "--", pip_spec],
+            [uv, "venv", str(self.venv_dir), "-p", "3.12"],
             check=True,
-            timeout=_remaining_sec(deadline, 900.0),
+            timeout=_remaining_sec(deadline, 600.0),
         )
-        exe = shutil.which("sgl-omni")
-        if not exe:
+        subprocess.run(
+            [
+                uv, "pip", "install",
+                "--python", str(self.venv_dir / "bin" / "python"),
+                "--prerelease=allow", "--", pip_spec,
+            ],
+            check=True,
+            timeout=_remaining_sec(deadline, 1200.0),
+        )
+        if not exe.is_file():
             raise RuntimeError("sgl-omni のインストール後に実行ファイルが見つかりません")
-        return exe
+        return str(exe)
+
+    def installed_version(self) -> str:
+        """Installed sglang-omni version, read from the Python 3.12 venv.
+
+        The host interpreter never sees the package (it lives only in the
+        venv), so the manifest's version record (R-08) must ask the venv's
+        own Python instead of the host's importlib.metadata.
+        """
+        venv_python = self.venv_dir / "bin" / "python"
+        if venv_python.is_file():
+            try:
+                out = subprocess.run(
+                    [
+                        str(venv_python), "-c",
+                        "import importlib.metadata; print(importlib.metadata.version('sglang-omni'))",
+                    ],
+                    check=True, capture_output=True, text=True, timeout=60,
+                )
+                ver = out.stdout.strip()
+                if ver:
+                    return ver
+            except Exception:
+                pass
+        return "unknown"
 
     def is_healthy(self) -> bool:
         if self.proc is None or self.proc.poll() is not None:
@@ -809,10 +857,7 @@ def main() -> int:
 
                 if not official_srv.start(deadline):
                     raise RuntimeError(f"公式推論サーバーの起動に失敗しました（ログ: {official_srv.log_path}）")
-                try:
-                    sgl_ver = importlib.metadata.version("sglang-omni")
-                except importlib.metadata.PackageNotFoundError:
-                    sgl_ver = "unknown"
+                sgl_ver = official_srv.installed_version()
                 manifest["environment"]["sglang_omni_version"] = sgl_ver
                 manifest["environment"]["sglang_pip_spec"] = eo.get("sglang_pip_spec")
                 _flush_manifest()
