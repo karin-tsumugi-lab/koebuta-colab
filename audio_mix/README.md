@@ -131,6 +131,7 @@ python3 audio_mix/yomibuta_mix.py \
 - `category` は `"action"` / `"foley"` / `"ambience"` / `"distant"` から選びます（さらに微調整したい場合は `"gain_offset_db": -2.0` のように相対補正を足せます）。
 - 長い素材の一部分だけ使いたい場合は `"trim_start_ms": 1000, "trim_end_ms": 3500` を指定できます。
 - `insert_after` に効果音を指定した発話では、既存の `pause_after_ms` を効果音とその前後の間で置き換えます。間の長さは `pre_gap_ms` と `post_gap_ms` で調整してください。
+- 各発話やモノラル効果音にはバイノーラル空間配置（`"position": "right_close"` / `"move_center_to_right"` 等）や、同時・時間差囁き（`"sync_with_id"` / `"start_offset_ms"` / `"simultaneous_tts_atten_db"`）も指定できます。詳細は [ASMR音声・バイノーラル脚本制作ガイド](../docs/ASMR_PRODUCTION_GUIDE.md) を参照してください。
 
 ### 手順4：`--dry-run` で確認し、ミキシング済みWAVを書き出す
 

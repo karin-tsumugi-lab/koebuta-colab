@@ -9,7 +9,7 @@ Yomibuta は、Koebuta v3 の朗読生成パイプラインを基盤に、**`Ara
 | モード | 設定 (`backend` / `quant`) | 推奨 Colab GPU | 特徴 |
 |---|---|---|---|
 | **CU 節約・テスト／実用軽量** | `speech_cpp_gguf` / `IQ3_XXS` | **T4 (16 GB)** / L4 | 同梱の事前ビルド済み単体バイナリ（`bin/speech_cuda13_sm75_89.gz`）により **0 秒ビルド**。常駐 `speech serve` での発話合成は **T4 で RTFx 1.07〜1.41**、**L4 で合成部 RTFx 約 1.9**（初回 GGUF 取得・モデルロード除く。単発コールド CLI 等の内訳は [実測ベンチマーク](docs/BENCHMARKS.md) 参照） |
-| **本番・最高品質（非量子化）** | `official` / `none` | **A100 (80 GB)** / G4 等 | `sglang-omni`（PyPI 安定版／コミット固定可）で `Aratako/Drama-3-Japanese` 公式非量子化ウェイトを直接推論 |
+| **本番・最高品質（公式重み）** | `official` / `none` | **G4 (96 GB)** / H100 等 (`sm_89+`) | `sglang-omni`（Python 3.12 分離 venv 自動構築）で `Aratako/Drama-3-Japanese` 公式重み（`bsgemm-moe` / `fp8e4nv`）を直接推論（※Ampere 世代の A100 `sm_80` は `fp8e4nv` 非対応のため GGUF 経路を使用） |
 
 ---
 
@@ -50,5 +50,5 @@ Yomibuta は、Koebuta v3 の朗読生成パイプラインを基盤に、**`Ara
 ## 関連ドキュメント・ライセンス
 - [移植・拡張設計書](docs/DRAMA3_PORTING_DESIGN.md) / [実測ベンチマーク記録](docs/BENCHMARKS.md)
 - [シナリオ JSON 仕様書 v2](prompts/01_SPEC_SHEET_V2.md) / [公式タグ一覧](prompts/TAG_LIST.md)
-- [参照音声作成キット](voice_kit/README.md) / [効果音・環境音ミキシングガイド](audio_mix/README.md)
+- [参照音声作成キット](voice_kit/README.md) / [効果音・環境音ミキシングガイド](audio_mix/README.md) / [ASMR・バイノーラル制作ガイド](docs/ASMR_PRODUCTION_GUIDE.md)
 - [ライセンス](LICENSE) / [第三者のコード・モデルと利用条件](THIRD_PARTY_NOTICES.md)（*Built with Fish Audio.* モデル重みは Fish Audio Community License 1.0 に従い非商用・個人／研究用途限定）

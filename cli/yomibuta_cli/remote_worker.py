@@ -384,7 +384,8 @@ class _OfficialSglangServer:
     ):
         self.model_id = model_id
         self.job_dir = job_dir
-        self.venv_dir = runtime_root / "venv-sgl"
+        self.pip_spec = str(eo.get("sglang_pip_spec") or DEFAULT_SGLANG_PIP_SPEC).strip()
+        self.venv_dir = runtime_root / f"venv-sgl-{digest(self.pip_spec)[:12]}"
         self.log_path = job_dir / "sgl_omni_serve.log"
         self.seed = seed
         self.eo = eo
@@ -392,12 +393,14 @@ class _OfficialSglangServer:
         self.port = _find_free_port()
         self.proc: subprocess.Popen | None = None
         self._log_fh: IO[str] | None = None
+        self._ref_uri_cache: dict[str, str] = {}
 
     def _ensure_installed(self, deadline: float) -> str:
         exe = self.venv_dir / "bin" / "sgl-omni"
-        if exe.is_file():
+        ready_marker = self.venv_dir / ".yomibuta_ready"
+        if exe.is_file() and ready_marker.is_file():
             return str(exe)
-        pip_spec = str(self.eo.get("sglang_pip_spec") or DEFAULT_SGLANG_PIP_SPEC).strip()
+        pip_spec = self.pip_spec
         print(f"PROGRESS Installing {pip_spec} for official Drama-3 backend...", flush=True)
         # sglang-omni (every published version) requires Python <3.13, while
         # the Colab host interpreter is Python 3.13, so installing into the
@@ -435,6 +438,7 @@ class _OfficialSglangServer:
         )
         if not exe.is_file():
             raise RuntimeError("sgl-omni のインストール後に実行ファイルが見つかりません")
+        ready_marker.write_text(pip_spec + "\n", encoding="utf-8")
         return str(exe)
 
     def installed_version(self) -> str:
@@ -472,19 +476,31 @@ class _OfficialSglangServer:
 
     def start(self, deadline: float, startup_timeout: float = 900.0) -> bool:
         self.stop()
-        exe = self._ensure_installed(deadline)
-        self.port = _find_free_port()
-        # On 40GB GPUs (e.g. A100-SXM4-40GB), unquantized Drama-3 (~36.6 GiB) needs tight colocated budgets.
         vram_mib = 0
+        cc_tuple: tuple[int, int] | None = None
         try:
             mem_out = subprocess.run(
-                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                ["nvidia-smi", "--query-gpu=memory.total,compute_cap", "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=10,
             )
             if mem_out.returncode == 0 and mem_out.stdout.strip():
-                vram_mib = int(mem_out.stdout.strip().splitlines()[0].strip())
+                first_row = [p.strip() for p in mem_out.stdout.strip().splitlines()[0].split(",")]
+                if first_row and first_row[0]:
+                    vram_mib = int(first_row[0])
+                if len(first_row) >= 2 and "." in first_row[1]:
+                    maj_s, min_s = first_row[1].split(".", 1)
+                    cc_tuple = (int(maj_s), int(min_s))
         except Exception:
             vram_mib = 0
+            cc_tuple = None
+        if self.model_id == "Aratako/Drama-3-Japanese" and cc_tuple is not None and cc_tuple < (8, 9):
+            raise RuntimeError(
+                f"{self.model_id} (bsgemm-moe / fp8e4nv) の公式推論には Compute Capability 8.9 以上の GPU "
+                f"(Colab G4 / H100 等) が必須です (検出: sm_{cc_tuple[0]}{cc_tuple[1]})。"
+                "A100/L4/T4 では backend='speech_cpp_gguf' を使用してください。"
+            )
+        exe = self._ensure_installed(deadline)
+        self.port = _find_free_port()
         tight_40gb = (self.quant != "fp8") and (0 < vram_mib <= 45000)
         max_new_tokens = max(64, int(round(float(self.eo["max_seconds"]) * 25)))
         if tight_40gb:
@@ -554,13 +570,15 @@ class _OfficialSglangServer:
         if self.eo.get("repetition_penalty") is not None:
             body["repetition_penalty"] = float(self.eo["repetition_penalty"])
         if voice_clips:
-            body["references"] = [
-                {
-                    "audio_path": "data:audio/wav;base64," + base64.b64encode(Path(clip["local_wav"]).read_bytes()).decode("ascii"),
-                    "text": clip["transcript"],
-                }
-                for clip in voice_clips
-            ]
+            refs = []
+            for clip in voice_clips:
+                resolved = str(Path(clip["local_wav"]).resolve())
+                uri = self._ref_uri_cache.get(resolved)
+                if uri is None:
+                    uri = "data:audio/wav;base64," + base64.b64encode(Path(resolved).read_bytes()).decode("ascii")
+                    self._ref_uri_cache[resolved] = uri
+                refs.append({"audio_path": uri, "text": clip["transcript"]})
+            body["references"] = refs
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/v1/audio/speech",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),

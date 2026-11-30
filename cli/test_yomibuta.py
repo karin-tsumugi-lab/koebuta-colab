@@ -1161,6 +1161,79 @@ class TestVoiceKitAndInspectorHygiene(unittest.TestCase):
         self.assertIn("function buildCliSettings(doc)", html_text)
         self.assertIn("exportCliSettingsBtn", html_text)
 
+    def test_official_sglang_server_sm89_guard_venv_ready_marker_and_ref_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            job_dir = tmp / "job"
+            rt_root = tmp / "rt"
+            eo = {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 30,
+                "max_seconds": 10.0,
+                "sglang_pip_spec": "sglang-omni[fishaudio]==0.2.0",
+            }
+            srv = remote_worker._OfficialSglangServer(
+                "Aratako/Drama-3-Japanese", job_dir, rt_root, 42, eo, "none"
+            )
+            self.assertTrue(srv.venv_dir.name.startswith("venv-sgl-"))
+
+            # 1. Compute capability < 8.9 (e.g. A100 sm_80) fails fast BEFORE _ensure_installed()
+            sm80_res = subprocess.CompletedProcess(["nvidia-smi"], 0, stdout="40960, 8.0\n", stderr="")
+            with (
+                mock.patch("subprocess.run", return_value=sm80_res),
+                mock.patch.object(srv, "_ensure_installed") as ensure_mock,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "sm_80"):
+                    srv.start(deadline=remote_worker.time.monotonic() + 60.0)
+                ensure_mock.assert_not_called()
+
+            # 2. Incomplete venv (exe present without .yomibuta_ready) is NOT reused; with marker it IS reused
+            exe_path = srv.venv_dir / "bin" / "sgl-omni"
+            exe_path.parent.mkdir(parents=True, exist_ok=True)
+            exe_path.write_text("#!/bin/sh\n", encoding="utf-8")
+            marker_path = srv.venv_dir / ".yomibuta_ready"
+            marker_path.write_text(eo["sglang_pip_spec"] + "\n", encoding="utf-8")
+            self.assertEqual(srv._ensure_installed(remote_worker.time.monotonic() + 60.0), str(exe_path))
+
+            # 3. Base64 data URI cache reads reference WAV bytes once across repeated synthesize() calls
+            ref_wav = tmp / "ref_voice.wav"
+            _make_wav(ref_wav, frames=4410, sr=44100)
+            wav_bytes = ref_wav.read_bytes()
+            srv.proc = mock.Mock()
+            srv.proc.poll.return_value = None
+
+            class _FakeResp:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return wav_bytes
+
+            captured_bodies: list[dict] = []
+
+            def fake_urlopen(req, timeout=None):
+                captured_bodies.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            clips = [{"local_wav": str(ref_wav), "transcript": "テスト参照"}]
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                self.assertTrue(srv.synthesize("一文目", clips, tmp / "o1.wav", 42, remote_worker.time.monotonic() + 60.0))
+                ref_wav.unlink()  # Second call must succeed from in-memory URI cache without touching disk
+                self.assertTrue(srv.synthesize("二文目", clips, tmp / "o2.wav", 43, remote_worker.time.monotonic() + 60.0))
+            self.assertEqual(len(captured_bodies), 2)
+            self.assertNotIn("seed", captured_bodies[0])
+            self.assertTrue(captured_bodies[0]["references"][0]["audio_path"].startswith("data:audio/wav;base64,"))
+            self.assertEqual(
+                captured_bodies[0]["references"][0]["audio_path"],
+                captured_bodies[1]["references"][0]["audio_path"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

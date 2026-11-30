@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Yomibuta Audio Mixing Helper: Mix TTS utterances with SFX & ambience WAVs.
+"""Yomibuta Audio Mixing Helper: Mix TTS utterances with SFX, ambience & binaural ASMR spatialization.
 
 Standard-library only (Python 3.10+). Supports 16/24/32-bit PCM and 32-bit IEEE float WAVs,
 automatic 44.1kHz (or job-matched) stereo conversion, active-RMS category leveling with max gain cap,
-category-tuned high-pass filtering (80-100Hz), utterance-gap SFX insertion, ducked ambience overlays,
-and stereo-linked soft peak limiting (-1.0 dBFS).
+category-tuned high-pass filtering (80-100Hz), binaural ASMR spatial positioning & movement,
+simultaneous twin-utterance overlapping with automatic headroom, utterance-gap SFX insertion,
+ducked ambience overlays, and stereo-linked soft peak limiting (-1.0 dBFS).
 """
 from __future__ import annotations
 
@@ -52,6 +53,90 @@ CATEGORIES: dict[str, dict[str, float | bool]] = {
         'hpf_hz': 90.0,
     },
 }
+
+# Binaural / ASMR spatial presets (pan: -1.0=left, 0.0=center, +1.0=right)
+SPATIAL_PRESETS: dict[str, dict[str, float]] = {
+    'center': {'pan_start': 0.0, 'pan_end': 0.0, 'proximity': 0.0, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+    'far_center': {'pan_start': 0.0, 'pan_end': 0.0, 'proximity': 0.0, 'distance_db': -4.5, 'far_lpf_hz': 4200.0},
+    'left_mid': {'pan_start': -0.58, 'pan_end': -0.58, 'proximity': 0.40, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+    'right_mid': {'pan_start': 0.58, 'pan_end': 0.58, 'proximity': 0.40, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+    'left_close': {'pan_start': -0.82, 'pan_end': -0.82, 'proximity': 1.0, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+    'right_close': {'pan_start': 0.82, 'pan_end': 0.82, 'proximity': 1.0, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+    'move_center_to_right': {'pan_start': 0.0, 'pan_end': 0.80, 'proximity': 0.65, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+    'move_center_to_left': {'pan_start': 0.0, 'pan_end': -0.80, 'proximity': 0.65, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+    'move_right_to_left': {'pan_start': 0.85, 'pan_end': -0.85, 'proximity': 0.85, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+    'move_left_to_right': {'pan_start': -0.85, 'pan_end': 0.85, 'proximity': 0.85, 'distance_db': 0.0, 'far_lpf_hz': 0.0},
+}
+
+SPATIAL_KEYS: frozenset[str] = frozenset({
+    'preset',
+    'pan_start',
+    'pan_end',
+    'proximity',
+    'distance_db',
+    'far_lpf_hz',
+    'micro_motion',
+})
+
+ALLOWED_PLAN_KEYS: frozenset[str] = frozenset({
+    'target_tts_rms_db',
+    'tts_gain_db',
+    'simultaneous_tts_atten_db',
+    'sample_rate',
+    'segments_zip',
+    'leading_pause_ms',
+    'trailing_pause_ms',
+    'utterances',
+    'overlays',
+})
+
+ALLOWED_UTTERANCE_KEYS: frozenset[str] = frozenset({
+    'id',
+    'file',
+    'pause_after_ms',
+    'notes',
+    'insert_after',
+    'position',
+    'spatial',
+    'gain_offset_db',
+    'sync_with_id',
+    'start_offset_ms',
+})
+
+ALLOWED_INSERT_KEYS: frozenset[str] = frozenset({
+    'wav',
+    'category',
+    'pre_gap_ms',
+    'post_gap_ms',
+    'fade_in_ms',
+    'fade_out_ms',
+    'trim_start_ms',
+    'trim_end_ms',
+    'hpf_hz',
+    'gain_offset_db',
+    'max_gain_db',
+    'position',
+    'spatial',
+    'notes',
+})
+
+ALLOWED_OVERLAY_KEYS: frozenset[str] = frozenset({
+    'wav',
+    'category',
+    'start_id',
+    'end_id',
+    'loop',
+    'fade_in_ms',
+    'fade_out_ms',
+    'loop_crossfade_ms',
+    'trim_start_ms',
+    'trim_end_ms',
+    'hpf_hz',
+    'gain_offset_db',
+    'max_gain_db',
+    'duck_db',
+    'notes',
+})
 
 
 _EXTENSIBLE_GUID_TAIL = b'\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71'
@@ -109,6 +194,416 @@ def db_to_lin(db: float) -> float:
 
 def lin_to_db(val: float) -> float:
     return 20.0 * math.log10(val) if val > 1e-9 else -99.9
+
+
+def _coerce_finite_float(val: object, field_name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ValueError(f'position.{field_name} には有限の数値を指定してください: {val!r}')
+    return float(val)
+
+
+def _default_micro_motion(pan_start: float, pan_end: float, proximity: float) -> float:
+    if abs(pan_end - pan_start) > 1e-4:
+        return 0.0
+    return 0.045 * proximity if (proximity >= 0.3 and abs(pan_start) >= 0.4) else 0.0
+
+
+def parse_spatial_spec(position: str | dict | None) -> dict[str, float] | None:
+    """Validate and normalize a spatial preset name or custom parameter dict (idempotent)."""
+    if position is None:
+        return None
+    if isinstance(position, str):
+        if position not in SPATIAL_PRESETS:
+            raise ValueError(f'未対応の空間プリセットです: {position}（選択可能: {", ".join(SPATIAL_PRESETS)}）')
+        base = SPATIAL_PRESETS[position]
+        return {
+            **base,
+            'micro_motion': _default_micro_motion(base['pan_start'], base['pan_end'], base['proximity']),
+        }
+    if isinstance(position, dict):
+        if not position:
+            raise ValueError('position オブジェクトが空です')
+        unknown = sorted(set(position.keys()) - SPATIAL_KEYS)
+        if unknown:
+            raise ValueError(
+                f'position に未対応のキーがあります: {", ".join(unknown)}'
+                f'（使用可能: {", ".join(sorted(SPATIAL_KEYS))}）'
+            )
+        preset_name = position.get('preset', 'center')
+        if not isinstance(preset_name, str) or preset_name not in SPATIAL_PRESETS:
+            raise ValueError(f'未対応の空間プリセットです: {preset_name}（選択可能: {", ".join(SPATIAL_PRESETS)}）')
+        base = SPATIAL_PRESETS[preset_name]
+
+        pan_start = _coerce_finite_float(position.get('pan_start', base['pan_start']), 'pan_start')
+        if 'pan_end' in position:
+            pan_end = _coerce_finite_float(position['pan_end'], 'pan_end')
+        elif 'preset' in position:
+            pan_end = base['pan_end']
+        else:
+            pan_end = pan_start
+        proximity = _coerce_finite_float(position.get('proximity', base['proximity']), 'proximity')
+        distance_db = _coerce_finite_float(position.get('distance_db', base['distance_db']), 'distance_db')
+        far_lpf_hz = _coerce_finite_float(position.get('far_lpf_hz', base['far_lpf_hz']), 'far_lpf_hz')
+        if far_lpf_hz < 0.0:
+            raise ValueError(f'position.far_lpf_hz は 0 以上で指定してください: {far_lpf_hz}')
+
+        c_pan_start = max(-1.0, min(1.0, pan_start))
+        c_pan_end = max(-1.0, min(1.0, pan_end))
+        c_prox = max(0.0, min(1.0, proximity))
+
+        if 'micro_motion' in position:
+            raw_mm = _coerce_finite_float(position['micro_motion'], 'micro_motion')
+            if raw_mm < 0.0 or raw_mm > 0.25:
+                raise ValueError(f'position.micro_motion は 0.0〜0.25 の範囲で指定してください: {raw_mm}')
+            micro_motion = 0.0 if abs(c_pan_end - c_pan_start) > 1e-4 else raw_mm
+        else:
+            micro_motion = _default_micro_motion(c_pan_start, c_pan_end, c_prox)
+
+        return {
+            'pan_start': c_pan_start,
+            'pan_end': c_pan_end,
+            'proximity': c_prox,
+            'distance_db': distance_db,
+            'far_lpf_hz': far_lpf_hz,
+            'micro_motion': micro_motion,
+        }
+    raise ValueError('position はプリセット名またはオブジェクトで指定してください')
+
+
+def _is_noop_spatial(cfg: dict[str, float]) -> bool:
+    return (
+        abs(cfg['pan_start']) < 1e-4
+        and abs(cfg['pan_end']) < 1e-4
+        and cfg['proximity'] < 1e-4
+        and abs(cfg['distance_db']) < 0.05
+        and cfg['far_lpf_hz'] <= 0.0
+        and cfg.get('micro_motion', 0.0) < 1e-5
+    )
+
+
+def _is_true_stereo(left: array, right: array) -> bool:
+    """Detect whether L/R contain genuinely distinct stereo/binaural channels rather than dual-mono."""
+    n = len(left)
+    if n == 0 or n != len(right):
+        return False
+    stride = max(1, n // 4096)
+    max_diff = 0.0
+    diff_sq = 0.0
+    sum_sq = 0.0
+    for i in range(0, n, stride):
+        lv = left[i]
+        rv = right[i]
+        d = abs(lv - rv)
+        if d > max_diff:
+            max_diff = d
+        diff_sq += (lv - rv) * (lv - rv)
+        sum_sq += lv * lv + rv * rv
+    return max_diff > 1e-3 and diff_sq > 1e-4 * max(1e-12, sum_sq)
+
+
+def _head_shadow_one_pole_beta(sr: int, shadow_mix: float) -> float:
+    """Compute 1st-order LPF coefficient beta without comb-filtering; approaches exact 1.0 as shadow_mix -> 0."""
+    if shadow_mix <= 1e-4:
+        return 1.0
+    omega = (2.0 * math.pi * 1600.0 / sr) / (shadow_mix ** 1.2)
+    if omega >= 36.0:
+        return 1.0
+    return 1.0 - math.exp(-omega)
+
+
+def _equal_power_binaural_gains(apan: float, max_ild_db: float) -> tuple[float, float]:
+    """Compute equal-power-normalized near and far ear gains preserving ILD ratio and center loudness."""
+    far_rel = db_to_lin(-apan * max_ild_db)
+    near_gain = min(1.35, math.sqrt(2.0 / (1.0 + far_rel * far_rel)))
+    return near_gain, near_gain * far_rel
+
+
+def _apply_biquad(samples: array, b0: float, b1: float, b2: float, a1: float, a2: float) -> array:
+    out = array('f', [0.0]) * len(samples)
+    x1 = x2 = y1 = y2 = 0.0
+    for i, x0 in enumerate(samples):
+        y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        out[i] = y0
+        x2, x1 = x1, x0
+        y2, y1 = y1, y0
+    return out
+
+
+def apply_lowpass_biquad(samples: array, sr: int, cutoff_hz: float, q: float = 0.707) -> array:
+    if cutoff_hz <= 0.0 or cutoff_hz >= sr * 0.48 or not samples:
+        return samples
+    w0 = 2.0 * math.pi * cutoff_hz / sr
+    cw = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * q)
+    b0 = (1.0 - cw) * 0.5
+    b1 = 1.0 - cw
+    b2 = b0
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cw
+    a2 = 1.0 - alpha
+    return _apply_biquad(samples, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+
+
+def apply_shelf_biquad(samples: array, sr: int, freq_hz: float, gain_db: float, *, high: bool = False, q: float = 0.707) -> array:
+    if abs(gain_db) < 0.05 or freq_hz <= 0.0 or freq_hz >= sr * 0.48 or not samples:
+        return samples
+    amp = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * math.pi * freq_hz / sr
+    cw = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * q)
+    two_sqrt_a_alpha = 2.0 * math.sqrt(amp) * alpha
+    if not high:
+        b0 = amp * ((amp + 1.0) - (amp - 1.0) * cw + two_sqrt_a_alpha)
+        b1 = 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cw)
+        b2 = amp * ((amp + 1.0) - (amp - 1.0) * cw - two_sqrt_a_alpha)
+        a0 = (amp + 1.0) + (amp - 1.0) * cw + two_sqrt_a_alpha
+        a1 = -2.0 * ((amp - 1.0) + (amp + 1.0) * cw)
+        a2 = (amp + 1.0) + (amp - 1.0) * cw - two_sqrt_a_alpha
+    else:
+        b0 = amp * ((amp + 1.0) + (amp - 1.0) * cw + two_sqrt_a_alpha)
+        b1 = -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cw)
+        b2 = amp * ((amp + 1.0) + (amp - 1.0) * cw - two_sqrt_a_alpha)
+        a0 = (amp + 1.0) - (amp - 1.0) * cw + two_sqrt_a_alpha
+        a1 = 2.0 * ((amp - 1.0) - (amp + 1.0) * cw)
+        a2 = (amp + 1.0) - (amp - 1.0) * cw - two_sqrt_a_alpha
+    return _apply_biquad(samples, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+
+
+def apply_peaking_biquad(samples: array, sr: int, freq_hz: float, gain_db: float, q: float = 2.2) -> array:
+    if abs(gain_db) < 0.05 or freq_hz <= 0.0 or freq_hz >= sr * 0.48 or not samples:
+        return samples
+    amp = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * math.pi * freq_hz / sr
+    cw = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * q)
+    b0 = 1.0 + alpha * amp
+    b1 = -2.0 * cw
+    b2 = 1.0 - alpha * amp
+    a0 = 1.0 + alpha / amp
+    a1 = -2.0 * cw
+    a2 = 1.0 - alpha / amp
+    return _apply_biquad(samples, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+
+
+def _apply_distance_and_proximity_chain(
+    samples: array,
+    sr: int,
+    dist_db: float,
+    far_lpf: float,
+    prox: float,
+) -> array:
+    out = array('f', samples)
+    if far_lpf > 0.0:
+        out = apply_lowpass_biquad(out, sr, far_lpf)
+    if abs(dist_db) >= 0.05:
+        dg = db_to_lin(dist_db)
+        for i in range(len(out)):
+            out[i] *= dg
+    if prox > 0.01:
+        out = apply_shelf_biquad(out, sr, 180.0, 2.4 * prox, high=False)
+        out = apply_shelf_biquad(out, sr, 9500.0, 2.2 * prox, high=True)
+        out = apply_peaking_biquad(out, sr, 7400.0, -1.8 * prox, q=3.0)
+    return out
+
+
+def _add_subtle_early_reflections(
+    out_l: array,
+    out_r: array,
+    mono: array,
+    sr: int,
+    prox: float,
+    pan_bias: float = 0.0,
+) -> None:
+    """Add ultra-subtle, direction-aware short early reflections (-25 dB) to relieve in-head/back localization."""
+    n = len(mono)
+    if n == 0 or prox <= 0.01:
+        return
+    er_src = apply_lowpass_biquad(mono, sr, 3400.0, q=0.707)
+    scale = 0.55 + 0.45 * prox
+    far_er_atten = 1.0 - 0.35 * min(1.0, abs(pan_bias))
+    primary_taps = ((int(sr * 0.0074), 0.038 * scale), (int(sr * 0.0136), -0.026 * scale))
+    secondary_taps = (
+        (int(sr * 0.0097), 0.036 * scale * far_er_atten),
+        (int(sr * 0.0168), -0.024 * scale * far_er_atten),
+    )
+    if pan_bias >= 0.0:
+        r_taps, l_taps = primary_taps, secondary_taps
+    else:
+        l_taps, r_taps = primary_taps, secondary_taps
+    for d, g in l_taps:
+        if 0 < d < n:
+            for i in range(d, n):
+                out_l[i] += er_src[i - d] * g
+    for d, g in r_taps:
+        if 0 < d < n:
+            for i in range(d, n):
+                out_r[i] += er_src[i - d] * g
+
+
+def apply_binaural_spatial(
+    left: array,
+    right: array,
+    sr: int,
+    position: str | dict | None,
+    *,
+    micro_phase: float = 0.0,
+) -> tuple[array, array]:
+    """Render mono/stereo audio into binaural ASMR space using ITD, equal-power ILD, 1-pole head shadow, and proximity EQ."""
+    cfg = parse_spatial_spec(position)
+    if cfg is None or _is_noop_spatial(cfg):
+        return left, right
+
+    n = len(left)
+    if n == 0:
+        return left, right
+
+    dist_db = cfg['distance_db']
+    far_lpf = cfg['far_lpf_hz']
+    prox = cfg['proximity']
+    pan_start = cfg['pan_start']
+    pan_end = cfg['pan_end']
+    micro_motion_cfg = cfg['micro_motion']
+
+    # Protect pre-recorded 2ch binaural/stereo assets from destructive mono collapse
+    if _is_true_stereo(left, right):
+        print(
+            'WARNING: 2chステレオ素材に position が指定されました。'
+            '元のバイノーラル位相を保護するためモノラル統合をスキップし、距離減衰・EQ・音量バランスのみ適用します。',
+            file=sys.stderr,
+        )
+        out_l = _apply_distance_and_proximity_chain(left, sr, dist_db, far_lpf, prox)
+        out_r = _apply_distance_and_proximity_chain(right, sr, dist_db, far_lpf, prox)
+        if abs(pan_start) >= 0.01 or abs(pan_end) >= 0.01:
+            inv_n = 1.0 / max(1, n - 1)
+            moving_st = abs(pan_end - pan_start) > 1e-4
+            if not moving_st:
+                atten = db_to_lin(-abs(pan_start) * 6.0)
+                if pan_start > 0.0:
+                    for i in range(n):
+                        out_l[i] *= atten
+                else:
+                    for i in range(n):
+                        out_r[i] *= atten
+            else:
+                for b0 in range(0, n, 32):
+                    b1 = min(n, b0 + 32)
+                    t_mid = 0.5 - 0.5 * math.cos(math.pi * ((0.5 * (b0 + b1 - 1)) * inv_n))
+                    pan_m = pan_start + (pan_end - pan_start) * t_mid
+                    atten = db_to_lin(-abs(pan_m) * 6.0)
+                    if pan_m >= 0.0:
+                        for i in range(b0, b1):
+                            out_l[i] *= atten
+                    else:
+                        for i in range(b0, b1):
+                            out_r[i] *= atten
+        return out_l, out_r
+
+    # Mix dual-mono source to single buffer for point-source HRTF rendering
+    mono = array('f', (0.5 * (left[i] + right[i]) for i in range(n)))
+    mono = _apply_distance_and_proximity_chain(mono, sr, dist_db, far_lpf, prox)
+
+    if abs(pan_start) < 0.01 and abs(pan_end) < 0.01 and micro_motion_cfg < 1e-5:
+        return mono, array('f', mono)
+
+    # Near-ear frontal pinna presence (3.2 kHz boost), scaled proportionally by |pan| so pan=0 crossing is exact
+    has_pinna = prox > 0.01
+    pinna_diff = (
+        array('f', (b - m for m, b in zip(mono, apply_peaking_biquad(mono, sr, 3200.0, 2.6 * prox, q=1.2))))
+        if has_pinna
+        else None
+    )
+
+    # Max ITD ~ 0.60 ms (approx 26.5 samples at 44.1kHz, 29 samples at 48kHz)
+    max_itd_samples = 0.00060 * sr
+    # Max ILD ratio on far ear relative to near ear: up to 12.5 dB when close to ear
+    max_ild_db = 8.0 + 4.5 * prox
+    shadow_scale = 0.70 + 0.30 * prox
+    pan_bias = 0.5 * (pan_start + pan_end)
+
+    out_l = array('f', [0.0]) * n
+    out_r = array('f', [0.0]) * n
+    moving = abs(pan_end - pan_start) > 1e-4
+    micro_motion_amp = 0.0 if moving else micro_motion_cfg
+
+    # Fast path for static positioning without micro-motion: precompute all constants outside the sample loop
+    if not moving and micro_motion_amp == 0.0:
+        pan = pan_start
+        apan = abs(pan)
+        delay = apan * max_itd_samples
+        near_gain, far_gain = _equal_power_binaural_gains(apan, max_ild_db)
+        beta = _head_shadow_one_pole_beta(sr, min(1.0, apan * shadow_scale))
+        lp_state = 0.0
+        near_src = (
+            array('f', (mono[i] + apan * pinna_diff[i] for i in range(n)))
+            if pinna_diff is not None
+            else mono
+        )
+
+        if pan >= 0.0:
+            near_out, far_out = out_r, out_l
+        else:
+            near_out, far_out = out_l, out_r
+
+        for i in range(n):
+            near_out[i] = near_src[i] * near_gain
+            src_pos = i - delay
+            if src_pos <= 0.0:
+                delayed = 0.0
+            else:
+                idx = int(src_pos)
+                frac = src_pos - idx
+                delayed = mono[idx] * (1.0 - frac) + mono[idx + 1] * frac if idx + 1 < n else mono[n - 1]
+            lp_state += beta * (delayed - lp_state)
+            far_out[i] = lp_state * far_gain
+        _add_subtle_early_reflections(out_l, out_r, mono, sr, prox, pan_bias)
+        return out_l, out_r
+
+    # Moving or micro-motion trajectory path: 32-sample control-rate updates with per-sample smooth ITD
+    inv_n = 1.0 / max(1, n - 1)
+    micro_w = 2.0 * math.pi * 0.28 / sr
+    lp_state = 0.0
+    for b0 in range(0, n, 32):
+        b1 = min(n, b0 + 32)
+        if moving:
+            t0 = 0.5 - 0.5 * math.cos(math.pi * (b0 * inv_n))
+            t1 = 0.5 - 0.5 * math.cos(math.pi * (min(n - 1, b1) * inv_n))
+            pan0 = pan_start + (pan_end - pan_start) * t0
+            pan1 = pan_start + (pan_end - pan_start) * t1
+        else:
+            pan0 = max(-1.0, min(1.0, pan_start + micro_motion_amp * math.sin(micro_w * b0 + micro_phase)))
+            pan1 = max(-1.0, min(1.0, pan_start + micro_motion_amp * math.sin(micro_w * min(n - 1, b1) + micro_phase)))
+        d_pan = (pan1 - pan0) / max(1, b1 - b0)
+
+        pan_mid = 0.5 * (pan0 + pan1)
+        apan_mid = abs(pan_mid)
+        near_gain, far_gain = _equal_power_binaural_gains(apan_mid, max_ild_db)
+        beta = _head_shadow_one_pole_beta(sr, min(1.0, apan_mid * shadow_scale))
+
+        pan = pan0
+        for i in range(b0, b1):
+            apan = abs(pan)
+            delay = apan * max_itd_samples
+            src_pos = i - delay
+            if src_pos <= 0.0:
+                delayed = 0.0
+            else:
+                idx = int(src_pos)
+                frac = src_pos - idx
+                delayed = mono[idx] * (1.0 - frac) + mono[idx + 1] * frac if idx + 1 < n else mono[n - 1]
+            lp_state += beta * (delayed - lp_state)
+            near_val = mono[i] + apan * pinna_diff[i] if pinna_diff is not None else mono[i]
+            near_sample = near_val * near_gain
+            far_sample = lp_state * far_gain
+            if pan >= 0.0:
+                out_r[i] = near_sample
+                out_l[i] = far_sample
+            else:
+                out_l[i] = near_sample
+                out_r[i] = far_sample
+            pan += d_pan
+
+    _add_subtle_early_reflections(out_l, out_r, mono, sr, prox, pan_bias)
+    return out_l, out_r
 
 
 def read_wav_bytes(data: bytes, label: str = '<memory>') -> tuple[int, int, array, array, str]:
@@ -580,12 +1075,21 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
     plan_path = plan_path.expanduser().resolve()
     base_dir = plan_path.parent
     plan = _load_strict_json(plan_path)
+    unknown_plan = sorted(set(plan.keys()) - ALLOWED_PLAN_KEYS)
+    if unknown_plan:
+        raise ValueError(f'{plan_path.name}: 未対応のトップレベルキーがあります: {", ".join(unknown_plan)}')
 
     sr = _req_int(plan.get('sample_rate', TARGET_SAMPLE_RATE), 'sample_rate', min_val=8000, max_val=384000)
     target_tts_rms = _req_float(plan.get('target_tts_rms_db', -18.0), 'target_tts_rms_db', min_val=-60.0, max_val=0.0)
     explicit_tts_gain = plan.get('tts_gain_db')
     if explicit_tts_gain is not None:
         explicit_tts_gain = _req_float(explicit_tts_gain, 'tts_gain_db', min_val=-60.0, max_val=36.0)
+    sim_tts_atten_db = _req_float(
+        plan.get('simultaneous_tts_atten_db', -2.0),
+        'simultaneous_tts_atten_db',
+        min_val=-24.0,
+        max_val=0.0,
+    )
     utterances = plan.get('utterances')
     if not isinstance(utterances, list) or not utterances:
         raise ValueError('utterances は空でない配列を指定してください')
@@ -642,6 +1146,11 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
         for u_idx, u in enumerate(utterances):
             if not isinstance(u, dict):
                 raise ValueError(f'utterances[{u_idx}] がオブジェクトではありません')
+            unknown_u = sorted(set(u.keys()) - ALLOWED_UTTERANCE_KEYS)
+            if unknown_u:
+                raise ValueError(f'utterances[{u_idx}] に未対応のキーがあります: {", ".join(unknown_u)}')
+            if 'position' in u and 'spatial' in u:
+                raise ValueError(f'utterances[{u_idx}] で position と spatial は同時に指定できません')
             uid = u.get('id')
             if not isinstance(uid, str) or not uid.strip():
                 raise ValueError(f'utterances[{u_idx}] に有効な id がありません')
@@ -681,23 +1190,74 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
             tts_gain_db = round(clamped_gain, 2)
         tts_gain_lin = db_to_lin(tts_gain_db)
 
-        # 2. Build main timeline (utterances + inserted SEs + pauses) and record utterance spans
-        timeline_items: list[tuple[str, str, int, int, array | None, array | None]] = []
+        # 2. Build main timeline (utterances + inserted SEs + pauses/overlaps) and record utterance spans
+        timeline_items: list[tuple[str, str, int, int, array | None, array | None, float]] = []
         cursor = int(sr * leading_pause_ms / 1000)
+        sequential_frontier = cursor
+        max_audio_end = cursor
         utt_spans: dict[str, tuple[int, int]] = {}
         speech_regions: list[tuple[int, int]] = []
         se_reports = []
+        utt_positions: dict[str, str | dict] = {}
+        overlap_reports: list[dict[str, object]] = []
 
         for idx, (u, l_arr, r_arr, _, _) in enumerate(loaded_utts):
             uid = u['id']
-            start_frame = cursor
-            end_frame = cursor + len(l_arr)
+            u_gain_offset_db = (
+                _req_float(u['gain_offset_db'], f'utterance {uid}.gain_offset_db', min_val=-60.0, max_val=60.0)
+                if 'gain_offset_db' in u
+                else 0.0
+            )
+            u_gain_lin = tts_gain_lin * db_to_lin(u_gain_offset_db)
+
+            sync_id = u.get('sync_with_id')
+            offset_ms = (
+                _req_float(u['start_offset_ms'], f'utterance {uid}.start_offset_ms', min_val=-60000.0, max_val=60000.0)
+                if 'start_offset_ms' in u
+                else 0.0
+            )
+            offset_frames = int(round(sr * offset_ms / 1000.0))
+            if sync_id is not None:
+                if not isinstance(sync_id, str) or sync_id not in utt_spans:
+                    raise ValueError(
+                        f'発話 {uid} の sync_with_id が見つかりません（先に定義された発話IDを指定してください）: {sync_id!r}'
+                    )
+                start_frame = utt_spans[sync_id][0] + offset_frames
+            else:
+                start_frame = cursor + offset_frames
+            if start_frame < 0:
+                raise ValueError(f'発話 {uid} の開始位置が 0 秒未満になります（start_offset_ms={offset_ms}）')
+
+            pos_spec = u.get('position') if 'position' in u else u.get('spatial')
+            if pos_spec is not None:
+                parsed_pos = parse_spatial_spec(pos_spec)
+                utt_positions[uid] = pos_spec
+                if not dry_run and parsed_pos is not None:
+                    # Golden-angle phase offset per utterance prevents lockstep swaying when whispers overlap
+                    phase = (idx * 2.399963229728653) % (2.0 * math.pi)
+                    l_arr, r_arr = apply_binaural_spatial(l_arr, r_arr, sr, parsed_pos, micro_phase=phase)
+
+            end_frame = start_frame + len(l_arr)
+            for prev_id, (p_st, p_en) in utt_spans.items():
+                if start_frame < p_en and end_frame > p_st:
+                    overlap_reports.append({
+                        'id': uid,
+                        'overlaps_with': prev_id,
+                        'start_seconds': round(start_frame / sr, 3),
+                        'end_seconds': round(end_frame / sr, 3),
+                    })
             utt_spans[uid] = (start_frame, end_frame)
             speech_regions.append((start_frame, end_frame))
-            timeline_items.append(('tts', uid, start_frame, end_frame, l_arr, r_arr))
-            cursor = end_frame
+            timeline_items.append(('tts', uid, start_frame, end_frame, l_arr, r_arr, u_gain_lin))
+            max_audio_end = max(max_audio_end, end_frame)
+            local_cursor = end_frame
 
-            u_pause = _req_int(u.get('pause_after_ms', 280), f'utterance {uid}.pause_after_ms', min_val=0, max_val=60000)
+            u_pause = _req_float(
+                u.get('pause_after_ms', 280),
+                f'utterance {uid}.pause_after_ms',
+                min_val=-60000.0,
+                max_val=60000.0,
+            )
             inserts = u.get('insert_after')
             if inserts is not None and not isinstance(inserts, list):
                 raise ValueError(f'utterance {uid}: insert_after は配列を指定してください')
@@ -705,6 +1265,11 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
                 for ins_idx, ins in enumerate(inserts):
                     if not isinstance(ins, dict):
                         raise ValueError(f'utterance {uid} insert_after[{ins_idx}] がオブジェクトではありません')
+                    unknown_ins = sorted(set(ins.keys()) - ALLOWED_INSERT_KEYS)
+                    if unknown_ins:
+                        raise ValueError(f'utterance {uid} insert_after[{ins_idx}] に未対応のキーがあります: {", ".join(unknown_ins)}')
+                    if 'position' in ins and 'spatial' in ins:
+                        raise ValueError(f'utterance {uid} insert_after[{ins_idx}] で position と spatial は同時に指定できません')
                     ins_wav = ins.get('wav')
                     cue_ctx = f'insert_after (after_id={uid}, index={ins_idx}, wav={ins_wav!r})'
                     cat = ins.get('category', 'action')
@@ -716,6 +1281,8 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
                     post_ms = _req_int(ins.get('post_gap_ms', 250), f'{cue_ctx}.post_gap_ms', min_val=0, max_val=60000)
                     fade_in_ms = _req_int(ins.get('fade_in_ms', 30), f'{cue_ctx}.fade_in_ms', min_val=0, max_val=30000)
                     fade_out_ms = _req_int(ins.get('fade_out_ms', 50), f'{cue_ctx}.fade_out_ms', min_val=0, max_val=30000)
+                    se_pos = ins.get('position') if 'position' in ins else ins.get('spatial')
+                    parsed_se_pos = parse_spatial_spec(se_pos) if se_pos is not None else None
                     se_l, se_r, se_desc = load_audio_source(ins_wav, from_zip=False, context=cue_ctx)
                     se_l, se_r = slice_audio(
                         se_l, se_r, sr, ins.get('trim_start_ms'), ins.get('trim_end_ms'), context=cue_ctx
@@ -732,18 +1299,22 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
                         gain_offset_db=_req_float(ins.get('gain_offset_db', 0.0), f'{cue_ctx}.gain_offset_db', min_val=-60.0, max_val=60.0),
                         max_gain_db=ins.get('max_gain_db'),
                     )
-                    apply_fade(se_l, se_r, sr, fade_in_ms, fade_out_ms)
-                    g_lin = db_to_lin(gain_db)
-                    for i in range(len(se_l)):
-                        se_l[i] *= g_lin
-                        se_r[i] *= g_lin
+                    if not dry_run:
+                        apply_fade(se_l, se_r, sr, fade_in_ms, fade_out_ms)
+                        g_lin = db_to_lin(gain_db)
+                        for i in range(len(se_l)):
+                            se_l[i] *= g_lin
+                            se_r[i] *= g_lin
+                        if parsed_se_pos is not None:
+                            se_l, se_r = apply_binaural_spatial(se_l, se_r, sr, parsed_se_pos)
 
-                    cursor += int(sr * pre_ms / 1000)
-                    se_start = cursor
-                    se_end = cursor + len(se_l)
-                    timeline_items.append(('se', ins_wav, se_start, se_end, se_l, se_r))
-                    cursor = se_end + int(sr * post_ms / 1000)
-                    se_reports.append({
+                    local_cursor += int(sr * pre_ms / 1000)
+                    se_start = local_cursor
+                    se_end = local_cursor + len(se_l)
+                    timeline_items.append(('se', ins_wav, se_start, se_end, se_l, se_r, 1.0))
+                    local_cursor = se_end + int(sr * post_ms / 1000)
+                    max_audio_end = max(max_audio_end, local_cursor)
+                    se_entry: dict[str, object] = {
                         'type': 'insert_after',
                         'after_id': uid,
                         'wav': ins_wav,
@@ -753,19 +1324,36 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
                         'applied_gain_db': gain_db,
                         'gain_capped': capped,
                         'duration_seconds': round(len(se_l) / sr, 3),
-                    })
+                    }
+                    if se_pos is not None:
+                        se_entry['position'] = se_pos
+                    se_reports.append(se_entry)
+                if idx < len(loaded_utts) - 1:
+                    sequential_frontier = max(sequential_frontier, local_cursor)
+                    cursor = sequential_frontier
             else:
                 if idx < len(loaded_utts) - 1:
-                    cursor += int(sr * u_pause / 1000)
+                    sequential_frontier = max(sequential_frontier, local_cursor)
+                    pause_frames = int(round(sr * u_pause / 1000.0))
+                    next_pos = local_cursor + pause_frames
+                    if next_pos < 0:
+                        raise ValueError(f'発話 {uid} の pause_after_ms により次の開始位置が 0 秒未満になります: {u_pause}ms')
+                    if pause_frames < 0:
+                        cursor = next_pos
+                    else:
+                        sequential_frontier = max(sequential_frontier, next_pos)
+                        cursor = sequential_frontier
 
-        cursor += int(sr * trailing_pause_ms / 1000)
-        total_frames = cursor
+        total_frames = max_audio_end + int(sr * trailing_pause_ms / 1000)
 
         # 3. Prepare overlays (ambience / background tracks)
         overlay_tracks = []
         for ov_idx, ov in enumerate(raw_overlays):
             if not isinstance(ov, dict):
                 raise ValueError(f'overlays[{ov_idx}] がオブジェクトではありません')
+            unknown_ov = sorted(set(ov.keys()) - ALLOWED_OVERLAY_KEYS)
+            if unknown_ov:
+                raise ValueError(f'overlays[{ov_idx}] に未対応のキーがあります: {", ".join(unknown_ov)}')
             ov_wav = ov.get('wav')
             ov_ctx = f'overlays[{ov_idx}] (wav={ov_wav!r})'
             cat = ov.get('category', 'ambience')
@@ -825,7 +1413,7 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
                 'span_seconds': round((ov_end - ov_start) / sr, 3),
             })
 
-        report = {
+        report: dict[str, object] = {
             'status': 'dry_run_ok' if dry_run else 'mixed',
             'sample_rate': sr,
             'channels': 2,
@@ -837,23 +1425,68 @@ def run_mix(plan_path: Path, out_path: Path | None, *, dry_run: bool = False) ->
             'total_duration_seconds': round(total_frames / sr, 3),
             'tracks': se_reports,
         }
+        if utt_positions:
+            report['utterance_positions'] = utt_positions
+        if overlap_reports:
+            report['utterance_overlaps'] = overlap_reports
+            report['simultaneous_tts_atten_db'] = sim_tts_atten_db
         if dry_run:
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
 
         assert out_path is not None
 
-        # 4. Render master stereo float32 buffer
+        # 4. Render master stereo float32 buffer (TTS first, apply simultaneous-speech headroom if overlapping, then SE/overlays)
         mix_l = array('f', [0.0]) * total_frames
         mix_r = array('f', [0.0]) * total_frames
 
-        for kind, _, st, en, l_arr, r_arr in timeline_items:
-            if l_arr is None or r_arr is None:
+        for kind, _, st, en, l_arr, r_arr, item_g in timeline_items:
+            if kind != 'tts' or l_arr is None or r_arr is None:
                 continue
-            g = tts_gain_lin if kind == 'tts' else 1.0
             for i in range(en - st):
-                mix_l[st + i] += l_arr[i] * g
-                mix_r[st + i] += r_arr[i] * g
+                mix_l[st + i] += l_arr[i] * item_g
+                mix_r[st + i] += r_arr[i] * item_g
+
+        if overlap_reports and sim_tts_atten_db < -0.05 and total_frames > 0:
+            step = max(1, sr // 100)  # 10ms block
+            n_blocks = (total_frames + step - 1) // step + 1
+            counts = [0] * n_blocks
+            for sp_a, sp_b in speech_regions:
+                if sp_a < sp_b:
+                    ba = sp_a // step
+                    bb = min(n_blocks - 1, (sp_b - 1) // step)
+                    for bi in range(ba, bb + 1):
+                        counts[bi] += 1
+            sim_env = [1.0] * (n_blocks + 1)
+            cur = db_to_lin(sim_tts_atten_db * math.log2(counts[0])) if counts[0] >= 2 else 1.0
+            for bi in range(n_blocks):
+                c = counts[bi]
+                target = db_to_lin(sim_tts_atten_db * math.log2(c)) if c >= 2 else 1.0
+                alpha = 0.25 if target < cur else 0.10
+                cur = cur + (target - cur) * alpha
+                sim_env[bi] = cur
+            sim_env[n_blocks] = cur
+            inv_step = 1.0 / step
+            for bi in range(n_blocks):
+                g0 = sim_env[bi]
+                g1 = sim_env[bi + 1]
+                if abs(g0 - 1.0) < 1e-4 and abs(g1 - 1.0) < 1e-4:
+                    continue
+                b_start = bi * step
+                b_end = min(total_frames, b_start + step)
+                dg = (g1 - g0) * inv_step
+                g = g0
+                for idx_f in range(b_start, b_end):
+                    mix_l[idx_f] *= g
+                    mix_r[idx_f] *= g
+                    g += dg
+
+        for kind, _, st, en, l_arr, r_arr, item_g in timeline_items:
+            if kind == 'tts' or l_arr is None or r_arr is None:
+                continue
+            for i in range(en - st):
+                mix_l[st + i] += l_arr[i] * item_g
+                mix_r[st + i] += r_arr[i] * item_g
 
         # Build smooth ducking envelope (1.0 during silence, duck_lin during speech)
         for ov_loop, ov_fi_ms, ov_fo_ms, ov_xf_ms, ov_start, ov_end, ov_l, ov_r, gain_db, duck_db in overlay_tracks:

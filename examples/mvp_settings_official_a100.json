@@ -1,5 +1,5 @@
 {
-  "title": "Yomibuta 本番設定（A100/G4 公式非量子化）",
+  "title": "Yomibuta 本番設定（G4/H100 公式 bsgemm-moe）",
   "ttsEngine": "drama3",
   "ttsModel": "Aratako/Drama-3-Japanese",
   "backend": "official",
