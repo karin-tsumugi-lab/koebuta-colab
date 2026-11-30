@@ -19,7 +19,7 @@ DEFAULT_QUANT = "IQ3_XXS"
 DEFAULT_SAMPLE_RATE = 44100
 
 # Exact default PyPI spec for official backend reproducibility (override via engineOptions.sglang_pip_spec)
-DEFAULT_SGLANG_PIP_SPEC = "sglang-omni[fishaudio]==0.1.1"
+DEFAULT_SGLANG_PIP_SPEC = "sglang-omni[fishaudio]==0.2.0"
 
 GGUF_SPECS = {
     "IQ3_XXS": {

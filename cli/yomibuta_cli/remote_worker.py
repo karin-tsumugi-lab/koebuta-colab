@@ -9,6 +9,7 @@ Safety & recovery guarantees:
 """
 from __future__ import annotations
 
+import base64
 import gzip
 import json
 import os
@@ -372,10 +373,18 @@ class _ResidentSpeechServer:
 class _OfficialSglangServer:
     """Resident SGLang-Omni server adapter for official unquantized Drama-3-Japanese on A100/G4."""
 
-    def __init__(self, model_id: str, job_dir: Path, seed: int, eo: dict, quant: str | None = None):
+    def __init__(
+        self,
+        model_id: str,
+        job_dir: Path,
+        runtime_root: Path,
+        seed: int,
+        eo: dict,
+        quant: str | None = None,
+    ):
         self.model_id = model_id
         self.job_dir = job_dir
-        self.venv_dir = job_dir / ".venv-sgl"
+        self.venv_dir = runtime_root / "venv-sgl"
         self.log_path = job_dir / "sgl_omni_serve.log"
         self.seed = seed
         self.eo = eo
@@ -406,15 +415,20 @@ class _OfficialSglangServer:
         if not uv:
             raise RuntimeError("uv のインストール後に実行ファイルが見つかりません")
         subprocess.run(
-            [uv, "venv", str(self.venv_dir), "-p", "3.12"],
+            [uv, "venv", "--clear", str(self.venv_dir), "-p", "3.12"],
             check=True,
             timeout=_remaining_sec(deadline, 600.0),
         )
+        # Override descript-audiotools' legacy protobuf<3.20 pin so it coexists with sglang / nvidia-cutlass-dsl
+        override_file = self.venv_dir / "sgl_override.txt"
+        override_file.write_text("protobuf>=4.21.12\n", encoding="utf-8")
         subprocess.run(
             [
                 uv, "pip", "install",
                 "--python", str(self.venv_dir / "bin" / "python"),
-                "--prerelease=allow", "--", pip_spec,
+                "--prerelease=allow",
+                "--override", str(override_file),
+                "--", pip_spec,
             ],
             check=True,
             timeout=_remaining_sec(deadline, 1200.0),
@@ -456,17 +470,58 @@ class _OfficialSglangServer:
         except Exception:
             return False
 
-    def start(self, deadline: float, startup_timeout: float = 420.0) -> bool:
+    def start(self, deadline: float, startup_timeout: float = 900.0) -> bool:
         self.stop()
         exe = self._ensure_installed(deadline)
         self.port = _find_free_port()
-        cmd = [exe, "serve", "--model-path", self.model_id, "--host", "127.0.0.1", "--port", str(self.port)]
+        # On 40GB GPUs (e.g. A100-SXM4-40GB), unquantized Drama-3 (~36.6 GiB) needs tight colocated budgets.
+        vram_mib = 0
+        try:
+            mem_out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if mem_out.returncode == 0 and mem_out.stdout.strip():
+                vram_mib = int(mem_out.stdout.strip().splitlines()[0].strip())
+        except Exception:
+            vram_mib = 0
+        tight_40gb = (self.quant != "fp8") and (0 < vram_mib <= 45000)
+        max_new_tokens = max(64, int(round(float(self.eo["max_seconds"]) * 25)))
+        if tight_40gb:
+            max_new_tokens = min(max_new_tokens, 600)
+        self._max_new_tokens = max_new_tokens
+        cmd = [
+            exe, "serve",
+            "--model-path", self.model_id,
+            "--host", "127.0.0.1",
+            "--port", str(self.port),
+            "--tts_engine.factory.max_new_tokens", str(max_new_tokens),
+        ]
         if self.quant == "fp8":
-            cmd.extend(["--quantization", "fp8"])
+            cmd.extend(["--tts_engine.engine.quantization", "fp8"])
+        elif tight_40gb:
+            cmd.extend([
+                "--preprocessing.factory.device", "cpu",
+                "--preprocessing.factory.reference_encode_dtype", "float32",
+                "--preprocessing.total_reserve_bytes", "1048576",
+                "--tts_engine.gpu_memory_fraction", "0.97",
+                "--tts_engine.engine.disable_cuda_graph", "true",
+                "--tts_engine.engine.max_running_requests", "1",
+                "--tts_engine.engine.max_total_tokens", "2048",
+                "--vocoder.factory.device", "cpu",
+                "--vocoder.factory.decode_dtype", "float32",
+                "--vocoder.gpu_memory_fraction", "0.01",
+                "--vocoder.factory.window_cuda_graphs", "false",
+            ])
         print(f"PROGRESS Starting official sgl-omni server ({self.model_id}) on 127.0.0.1:{self.port}...", flush=True)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_fh = self.log_path.open("a", encoding="utf-8")
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=self._log_fh, text=True)
+        srv_env = {
+            **os.environ,
+            "PATH": f"{self.venv_dir / 'bin'}:{os.environ.get('PATH', '')}",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        }
+        self.proc = subprocess.Popen(cmd, env=srv_env, stdout=subprocess.DEVNULL, stderr=self._log_fh, text=True)
         wait_until = time.monotonic() + _remaining_sec(deadline, startup_timeout)
         while time.monotonic() < wait_until:
             if self.proc.poll() is not None:
@@ -494,15 +549,14 @@ class _OfficialSglangServer:
             "temperature": float(self.eo["temperature"]),
             "top_p": float(self.eo["top_p"]),
             "top_k": int(self.eo["top_k"]),
-            "max_new_tokens": max(64, int(round(float(self.eo["max_seconds"]) * 25))),
-            "seed": int(seed),
+            "max_new_tokens": int(getattr(self, "_max_new_tokens", max(64, int(round(float(self.eo["max_seconds"]) * 25))))),
         }
         if self.eo.get("repetition_penalty") is not None:
             body["repetition_penalty"] = float(self.eo["repetition_penalty"])
         if voice_clips:
             body["references"] = [
                 {
-                    "audio_path": str(Path(clip["local_wav"]).resolve()),
+                    "audio_path": "data:audio/wav;base64," + base64.b64encode(Path(clip["local_wav"]).read_bytes()).decode("ascii"),
                     "text": clip["transcript"],
                 }
                 for clip in voice_clips
@@ -524,6 +578,14 @@ class _OfficialSglangServer:
             return True
         except _DeadlineExceeded:
             raise
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:800]
+            except Exception:
+                pass
+            print(f"WARNING Official server HTTP {exc.code}: {err_body}", flush=True)
+            return False
         except Exception as exc:
             print(f"WARNING Official server request failed ({exc}).", flush=True)
             return False
@@ -839,7 +901,9 @@ def main() -> int:
                 manifest["takes"].append(rec)
         elif backend == "official":
             staged_refs: dict[str, list[dict]] = {}
-            official_srv = _OfficialSglangServer(settings["ttsModel"], job_dir, seed, eo, settings.get("quant"))
+            official_srv = _OfficialSglangServer(
+                settings["ttsModel"], job_dir, runtime_root, seed, eo, settings.get("quant")
+            )
             try:
                 for profile, clips in (plan.get("voices") or {}).items():
                     if profile not in used_profiles:
@@ -856,7 +920,10 @@ def main() -> int:
                         staged_refs[profile].append({"local_wav": str(flat_wav), "transcript": clip["transcript"]})
 
                 if not official_srv.start(deadline):
-                    raise RuntimeError(f"公式推論サーバーの起動に失敗しました（ログ: {official_srv.log_path}）")
+                    tail = ""
+                    if official_srv.log_path.is_file():
+                        tail = "\n" + official_srv.log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    raise RuntimeError(f"公式推論サーバーの起動に失敗しました（ログ: {official_srv.log_path}）{tail}")
                 sgl_ver = official_srv.installed_version()
                 manifest["environment"]["sglang_omni_version"] = sgl_ver
                 manifest["environment"]["sglang_pip_spec"] = eo.get("sglang_pip_spec")
