@@ -160,7 +160,7 @@ Drama-3 のゼロショット／フューショット音声クローンは、**�
   - `max_pause_frames`（既定 `36`）：環境変数 `SPEECH_DRAMA3_MAX_PAUSE_FRAMES` による長無音クランプ（`18` では読点での早期 EOS 切断が起きやすいため `36` を既定とする）。
   - `experts_on_cpu`（既定 `false`）：GPU 全載せ指定（`speech.cpp` 既定は `true` のため明示的に `false` を渡す）。
   - `repetition_penalty`（既定 `null`、範囲 `0.5〜2.0`）：`backend == "official"` 専用（`speech_cpp_gguf` ではモデル非対応のためエラー）。
-  - `sglang_pip_spec`（既定 `"sglang-omni[fishaudio]==0.1.0"`）：公式バックエンドのパッケージ固定指定。
+  - `sglang_pip_spec`（既定 `"sglang-omni[fishaudio]==0.1.1"`）：公式バックエンドのパッケージ固定指定。
   - ※`cloneCaption`（トップレベル設定、既定 `false`）：`voiceMode == "clone"` 時に自由記述 `[caption]` を先頭付与すると読み誤りを誘発するため、クローン時は既定で抑制し `TAG_LIST.md` の公式インラインタグのみで演出する。
 - `sampleRate`：Drama-3 の標準 `44100` Hz 統一。
 - **発話間ポーズ解決規則（Koebuta `faithful.py` 厳密互換）**：
