@@ -26,6 +26,16 @@ import urllib.request
 from pathlib import Path
 from typing import IO
 
+from yomibuta_cli.asr_qa import (
+    DEFAULT_QA_OPTIONS,
+    ResidentAsrServer,
+    ensure_asr_speech_binary,
+    ensure_haas_model,
+    ensure_janome_installed,
+    evaluate_qa,
+    qa_take_rank_key,
+    transcribe_cli,
+)
 from yomibuta_cli.audio import assemble_wavs, pack_segments_zip, wav_info
 from yomibuta_cli.core import (
     CONTRACT,
@@ -38,6 +48,7 @@ from yomibuta_cli.core import (
     file_hash,
     load_json,
 )
+from yomibuta_cli.drama3_tags import find_inline_brackets, strip_inline_tags
 
 OUT_CHUNK_BYTES = 40 * 1024 * 1024  # 40 MiB per download chunk
 MAX_SAFE_SEED = 9007199254740991
@@ -695,6 +706,88 @@ def _restore_take_warnings(rec: dict, warnings_out: list[dict]) -> None:
                 "max_seconds": rec.get("max_seconds"),
             }
         )
+    qa_info = rec.get("qa")
+    if isinstance(qa_info, dict) and not qa_info.get("passed", True):
+        warnings_out.append(
+            {
+                "code": "W_ASR_QA_MISMATCH",
+                "segment_id": sid,
+                "flags": qa_info.get("flags", []),
+                "reading_cer": qa_info.get("reading_cer"),
+                "asr_text": qa_info.get("asr_text", ""),
+            }
+        )
+
+
+class _AsrQaSession:
+    """Manages Haas-ja-v1.0 resident ASR server with bounded restart and CLI fallback."""
+
+    def __init__(self, speech_bin: Path, model_path: Path, qa_opts: dict, log_path: Path):
+        self.speech_bin = speech_bin
+        self.model_path = model_path
+        self.qa_opts = qa_opts
+        self.device = str(qa_opts["device"])
+        self.server = ResidentAsrServer(speech_bin, model_path, self.device, log_path)
+        self.serve_disabled = False
+        self.restarts = 0
+
+    def start(self, deadline: float) -> None:
+        if not self.server.start(lambda cap: _remaining_sec(deadline, cap)):
+            self.serve_disabled = True
+
+    def stop(self) -> None:
+        self.server.stop()
+
+    def inspect_wav(self, row: dict, wav_path: Path, deadline: float) -> dict:
+        t0 = time.monotonic()
+        rem_fn = lambda cap: _remaining_sec(deadline, cap)
+        asr_text: str | None = None
+        if not self.serve_disabled and not self.server.is_alive():
+            if self.restarts < 1:
+                self.restarts += 1
+                if not self.server.start(rem_fn):
+                    self.serve_disabled = True
+            else:
+                self.serve_disabled = True
+        if not self.serve_disabled and self.server.is_alive():
+            asr_text = self.server.transcribe(wav_path, rem_fn, reraise_exc_type=_DeadlineExceeded)
+            if asr_text is None:
+                self.server.stop()
+                if self.restarts >= 1:
+                    self.serve_disabled = True
+        if asr_text is None:
+            asr_text = transcribe_cli(self.speech_bin, self.model_path, self.device, wav_path, rem_fn)
+        asr_elapsed = round(time.monotonic() - t0, 3)
+        if asr_text is None:
+            return {
+                "passed": False,
+                "asr_text": "",
+                "reading_cer": 1.0,
+                "flags": ["asr_exec_error"],
+                "asr_elapsed_sec": asr_elapsed,
+            }
+        req = row["request"]
+        expected_text = row.get("qa_expected_text")
+        if expected_text is None:
+            expected_text = strip_inline_tags(req["spoken_text"])
+        inline_tags = row.get("qa_inline_tags")
+        if inline_tags is None:
+            inline_tags = find_inline_brackets(req["spoken_text"])
+        ev = evaluate_qa(
+            str(expected_text),
+            asr_text,
+            inline_tags=inline_tags,
+            caption=str(req.get("caption") or ""),
+            cer_threshold=float(self.qa_opts["cerThreshold"]),
+            tail_drop_ratio=float(self.qa_opts["tailDropRatio"]),
+        )
+        return {
+            "passed": bool(ev["passed"]),
+            "asr_text": str(ev["asr_text"]),
+            "reading_cer": float(ev["reading_cer"]),
+            "flags": list(ev["flags"]),
+            "asr_elapsed_sec": asr_elapsed,
+        }
 
 
 def _run_utterance_with_retries(
@@ -706,21 +799,27 @@ def _run_utterance_with_retries(
     sample_rate: int,
     max_seconds: float,
     attempt_fn,
+    asr_session: _AsrQaSession | None = None,
+    qa_opts: dict | None = None,
+    deadline: float = 0.0,
 ) -> tuple[dict, list[dict]]:
-    """Shared retry + WAV format validation + early-EOS / max_seconds detection across backends."""
+    """Shared retry + WAV format validation + early-EOS / max_seconds / Haas ASR QA across backends."""
     sid = row["segment_id"]
     filename = f"{sid}_{row['fingerprint'][:12]}.wav"
     out_wav = audio_dir / filename
     req = row["request"]
     spoken_chars = int(row["spoken_chars"])
     min_expected_sec = round(spoken_chars * 0.12, 3) if spoken_chars >= 6 else 0.0
-    max_attempts = 3
+    qa_enabled = asr_session is not None and bool((qa_opts or {}).get("enabled", False))
+    max_attempts = int(qa_opts["maxAttempts"]) if (qa_enabled and qa_opts) else 3
 
     best_wav_bytes: bytes | None = None
     best_meta: dict | None = None
     best_mode = "serve"
     best_elapsed = 0.0
     best_hit_max = False
+    best_qa: dict | None = None
+    best_rank: tuple[int, int, int, float, float] | None = None
     attempts_used = 0
     warnings: list[dict] = []
 
@@ -758,29 +857,51 @@ def _run_utterance_with_retries(
             raise RuntimeError(f"{sid}: 予期しないWAV形式 {meta}")
 
         hit_max = cli_hit_max or (max_seconds > 0 and meta["seconds"] >= max_seconds - 0.15)
-        # Prefer a non-truncated take over a max_seconds-truncated runaway take
-        take_better = (
-            best_meta is None
-            or (best_hit_max and not hit_max)
-            or (best_hit_max == hit_max and meta["seconds"] > best_meta["seconds"])
+        qa_res: dict | None = None
+        if qa_enabled and asr_session is not None:
+            qa_res = asr_session.inspect_wav(row, tmp_wav, deadline)
+            if not qa_res["passed"]:
+                print(
+                    f"WARNING {sid} (attempt {attempts_used}/{max_attempts}): "
+                    f"ASR QA mismatch flags={qa_res['flags']} cer={qa_res['reading_cer']} asr={qa_res['asr_text']!r}",
+                    flush=True,
+                )
+
+        cand_rank = qa_take_rank_key(
+            meta,
+            hit_max=hit_max,
+            min_expected_sec=min_expected_sec,
+            qa_result=qa_res,
         )
-        if take_better:
+        if best_rank is None or cand_rank < best_rank:
             best_wav_bytes = tmp_wav.read_bytes()
             best_meta = meta
             best_mode = used_mode
             best_elapsed = elapsed
             best_hit_max = hit_max
+            best_qa = qa_res
+            best_rank = cand_rank
         tmp_wav.unlink(missing_ok=True)
 
-        if meta["seconds"] >= min_expected_sec and not hit_max:
+        asr_ok_or_aborted = (
+            (not qa_enabled)
+            or (qa_res is not None and (qa_res["passed"] or "asr_exec_error" in qa_res["flags"]))
+        )
+        if meta["seconds"] >= min_expected_sec and not hit_max and asr_ok_or_aborted:
             break
 
     if best_wav_bytes is None or best_meta is None:
         raise RuntimeError(f"発話推論が全試行失敗しました: {sid}")
 
+    if qa_enabled and qa_opts and qa_opts.get("strict") and best_qa is not None and not best_qa["passed"]:
+        raise RuntimeError(
+            f"{sid}: ASR QA 検証に全試行 ({attempts_used}回) 不合格でした "
+            f"(flags={best_qa['flags']}, cer={best_qa['reading_cer']}, asr={best_qa['asr_text']!r})"
+        )
+
     out_wav.write_bytes(best_wav_bytes)
     early_eos = min_expected_sec > 0 and best_meta["seconds"] < min_expected_sec
-    rec_clean = {
+    rec_clean: dict = {
         "segment_id": sid,
         "filename": filename,
         "pause_after_ms": int(row["pause_after_ms"]),
@@ -795,11 +916,20 @@ def _run_utterance_with_retries(
         "rtfx": round(best_meta["seconds"] / best_elapsed, 3) if best_elapsed > 0 else 0.0,
         **best_meta,
     }
+    if best_qa is not None:
+        rec_clean["qa"] = best_qa
     _restore_take_warnings(rec_clean, warnings)
     return rec_clean, warnings
 
 
-def _load_saved_takes(state_path: Path, audio_dir: Path, sample_rate: int) -> dict[str, dict]:
+def _load_saved_takes(
+    state_path: Path,
+    audio_dir: Path,
+    sample_rate: int,
+    *,
+    qa_enabled: bool = False,
+    qa_strict: bool = False,
+) -> dict[str, dict]:
     if not state_path.is_file():
         return {}
     try:
@@ -810,6 +940,12 @@ def _load_saved_takes(state_path: Path, audio_dir: Path, sample_rate: int) -> di
         for filename, rec in raw.items():
             if not isinstance(rec, dict):
                 continue
+            if qa_enabled:
+                qa_rec = rec.get("qa")
+                if not isinstance(qa_rec, dict):
+                    continue
+                if qa_strict and not qa_rec.get("passed", False):
+                    continue
             wav_path = audio_dir / filename
             if not wav_path.is_file():
                 continue
@@ -889,6 +1025,9 @@ def main() -> int:
         requests = plan["requests"]
         sample_rate = int(settings.get("sampleRate", DEFAULT_SAMPLE_RATE))
         eo = settings["engineOptions"]
+        qa_opts = {**DEFAULT_QA_OPTIONS, **(settings.get("qaOptions") or {})}
+        qa_enabled = bool(qa_opts.get("enabled", True))
+        qa_strict = bool(qa_opts.get("strict", False))
         max_seconds = float(eo["max_seconds"])
         seed = int(settings["seed"])
         backend = settings.get("backend", "speech_cpp_gguf")
@@ -898,7 +1037,13 @@ def main() -> int:
             if r["request"].get("voice_profile") and r["request"]["voice_profile"] != "none"
         }
 
-        saved_takes = _load_saved_takes(takes_state_path, audio_dir, sample_rate)
+        saved_takes = _load_saved_takes(
+            takes_state_path,
+            audio_dir,
+            sample_rate,
+            qa_enabled=qa_enabled,
+            qa_strict=qa_strict,
+        )
         takes: list[dict] = []
 
         # Determine whether all requested utterances are already cached from a prior interrupted run
@@ -906,6 +1051,7 @@ def main() -> int:
 
         if not need_synthesis:
             print("PROGRESS All utterances already synthesized and verified; reusing cached takes.", flush=True)
+            bin_gz_path.unlink(missing_ok=True)
             for idx_b in range(bin_parts):
                 Path(f"{bin_gz_path}.part{idx_b:02d}").unlink(missing_ok=True)
             for stale_v in Path("/content").glob(f"yomibuta_{job_id}_voice_*.wav*"):
@@ -922,6 +1068,7 @@ def main() -> int:
             official_srv = _OfficialSglangServer(
                 settings["ttsModel"], job_dir, runtime_root, seed, eo, settings.get("quant")
             )
+            asr_session: _AsrQaSession | None = None
             try:
                 for profile, clips in (plan.get("voices") or {}).items():
                     if profile not in used_profiles:
@@ -945,6 +1092,14 @@ def main() -> int:
                 sgl_ver = official_srv.installed_version()
                 manifest["environment"]["sglang_omni_version"] = sgl_ver
                 manifest["environment"]["sglang_pip_spec"] = eo.get("sglang_pip_spec")
+                if qa_enabled:
+                    asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
+                    asr_model = ensure_haas_model(runtime_root, str(qa_opts["asrQuant"]))
+                    ensure_janome_installed(_remaining_sec(deadline, 180.0))
+                    manifest["environment"]["asr_qa_model"] = asr_model.name
+                    manifest["environment"]["asr_qa_device"] = str(qa_opts["device"])
+                    asr_session = _AsrQaSession(asr_bin, asr_model, qa_opts, job_dir / "haas_asr_serve.log")
+                    asr_session.start(deadline)
                 _flush_manifest()
 
                 official_restarts = 0
@@ -982,6 +1137,9 @@ def main() -> int:
                         sample_rate=sample_rate,
                         max_seconds=max_seconds,
                         attempt_fn=_official_attempt,
+                        asr_session=asr_session,
+                        qa_opts=qa_opts,
+                        deadline=deadline,
                     )
                     manifest["warnings"].extend(utt_warns)
                     saved_takes[filename] = rec_clean
@@ -991,6 +1149,8 @@ def main() -> int:
                     _flush_manifest()
             finally:
                 official_srv.stop()
+                if asr_session is not None:
+                    asr_session.stop()
                 for clips in staged_refs.values():
                     for c in clips:
                         Path(c["local_wav"]).unlink(missing_ok=True)
@@ -1001,6 +1161,14 @@ def main() -> int:
             model_path = _ensure_gguf_model(runtime_root, settings["quant"])
             manifest["environment"]["speech_binary_sha256"] = PREBUILT_BINARY_SHA256
             manifest["environment"]["gguf_file"] = model_path.name
+            asr_session = None
+            if qa_enabled:
+                asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
+                asr_model = ensure_haas_model(runtime_root, str(qa_opts["asrQuant"]))
+                ensure_janome_installed(_remaining_sec(deadline, 180.0))
+                manifest["environment"]["asr_qa_model"] = asr_model.name
+                manifest["environment"]["asr_qa_device"] = str(qa_opts["device"])
+                asr_session = _AsrQaSession(asr_bin, asr_model, qa_opts, job_dir / "haas_asr_serve.log")
             _flush_manifest()
 
             voice_files = _prepare_voice_profiles(
@@ -1016,10 +1184,13 @@ def main() -> int:
 
             server = _ResidentSpeechServer(speech_bin, model_path, voice_files, seed, eo, job_dir / "speech_serve.log")
             # Review N-01: Bound server startup attempts so an unstartable/hung server never spins 120s per retry!
-            serve_disabled = not server.start(deadline)
+            serve_disabled = False
             serve_restarts = 0
 
             try:
+                serve_disabled = not server.start(deadline)
+                if asr_session is not None:
+                    asr_session.start(deadline)
                 total = len(requests)
                 for idx, row in enumerate(requests, 1):
                     sid = row["segment_id"]
@@ -1073,6 +1244,9 @@ def main() -> int:
                         sample_rate=sample_rate,
                         max_seconds=max_seconds,
                         attempt_fn=_gguf_attempt,
+                        asr_session=asr_session,
+                        qa_opts=qa_opts,
+                        deadline=deadline,
                     )
                     manifest["warnings"].extend(utt_warns)
                     saved_takes[filename] = rec_clean
@@ -1082,6 +1256,8 @@ def main() -> int:
                     _flush_manifest()
             finally:
                 server.stop()
+                if asr_session is not None:
+                    asr_session.stop()
 
         result_wav = job_dir / "result.wav"
         segments_zip = job_dir / "segments.zip"

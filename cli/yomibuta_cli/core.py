@@ -30,6 +30,41 @@ GGUF_SPECS = {
     },
 }
 
+# Pinned official portable Linux x64 CPU build (AVX2/FMA/F16C, no AVX-512) for Haas-ja-v1.0 ASR QA
+ASR_SPEECH_CPU_ZIP_URL = (
+    "https://github.com/nyosegawa/speech.cpp/releases/download/v0.11.2/speech-0.11.2-linux-x64-cpu.zip"
+)
+ASR_SPEECH_CPU_ZIP_SHA256 = "e04de4380d8a0f1bdd61b1c61b7075363a7cadc78d31d40f64187750b0c39a7d"
+
+# Pinned Haas-ja-v1.0 GGUF specs matching speech.cpp 0.11.2 built-in catalog
+HAAS_ASR_SPECS = {
+    "Q8_0": {
+        "repo": "sakasegawa/Haas-ja-v1.0-GGUF",
+        "gguf_file": "Haas-616M-ja-v1.0-Q8_0.gguf",
+        "gguf_sha256": "cd5f60b2f1c411404b83fca4a65e3ce30a26d9e951b6a346529e65f22758afeb",
+    },
+    "Q6_K": {
+        "repo": "sakasegawa/Haas-ja-v1.0-GGUF",
+        "gguf_file": "Haas-616M-ja-v1.0-Q6_K.gguf",
+        "gguf_sha256": "19b33195b691abda293648a02702086754e1392728871d0dafcd3d50682f5dc3",
+    },
+    "Q5_K": {
+        "repo": "sakasegawa/Haas-ja-v1.0-GGUF",
+        "gguf_file": "Haas-616M-ja-v1.0-Q5_K.gguf",
+        "gguf_sha256": "880ee2d3068b98834d88cff5794442a7f36f1808a6b365a5f6188a060b689658",
+    },
+    "Q4_K": {
+        "repo": "sakasegawa/Haas-ja-v1.0-GGUF",
+        "gguf_file": "Haas-616M-ja-v1.0-Q4_K.gguf",
+        "gguf_sha256": "d24d53f29b75214a933ff482b0de1217e0a800f4118cca39ad6cf03609a89d6f",
+    },
+    "F16": {
+        "repo": "sakasegawa/Haas-ja-v1.0-GGUF",
+        "gguf_file": "Haas-616M-ja-v1.0-F16.gguf",
+        "gguf_sha256": "f752e02f68c1dfff795900e40aa82e5302976fb5360080fcbd330d8b3c992cd8",
+    },
+}
+
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 

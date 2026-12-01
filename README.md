@@ -42,13 +42,14 @@ Yomibuta は、Koebuta v3 の朗読生成パイプラインを基盤に、**`Ara
    python3 cli/yomibuta_generate.py \
      --recover works/my_book/run01 --stop-after-download
    ```
+   - 標準で **`Haas-ja-v1.0` による誤出力検知（ASR QA ガードレール）** が有効化されており、語尾切れ・無音崩壊・反復暴走・演出タグの誤読上げを自動検知してシードを変えながらリトライ選別します（詳細は [ASR QA 仕様書](docs/ASR_QA_SPEC.md)）。
    - 部分再生成は `--ids t0010,t0040` で発話単位指定が可能です。推論途中で中断したジョブを同一 `--session`・`--job` で途中再開する場合は、上書き保護のため新しい空の `--out` フォルダー（例：`works/my_book/run01_resume`）を指定してください（遠隔に残っている検証済み発話 WAV は自動再利用されます）。
    - 効果音・環境音のミキシングは [audio_mix/yomibuta_mix.py](audio_mix/yomibuta_mix.py)（44.1 kHz 標準対応）を使用します。
 
 ---
 
 ## 関連ドキュメント・ライセンス
-- [移植・拡張設計書](docs/DRAMA3_PORTING_DESIGN.md) / [実測ベンチマーク記録](docs/BENCHMARKS.md)
+- [移植・拡張設計書](docs/DRAMA3_PORTING_DESIGN.md) / [ASR 誤出力検知（QA）仕様書](docs/ASR_QA_SPEC.md) / [実測ベンチマーク記録](docs/BENCHMARKS.md)
 - [シナリオ JSON 仕様書 v2](prompts/01_SPEC_SHEET_V2.md) / [公式タグ一覧](prompts/TAG_LIST.md)
 - [参照音声作成キット](voice_kit/README.md) / [効果音・環境音ミキシングガイド](audio_mix/README.md) / [ASMR・バイノーラル制作ガイド](docs/ASMR_PRODUCTION_GUIDE.md)
 - [ライセンス](LICENSE) / [第三者のコード・モデルと利用条件](THIRD_PARTY_NOTICES.md)（*Built with Fish Audio.* モデル重みは Fish Audio Community License 1.0 に従い非商用・個人／研究用途限定）

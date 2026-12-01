@@ -5,6 +5,7 @@ import math
 import re
 from pathlib import Path
 
+from .asr_qa import ALLOWED_ASR_DEVICES, DEFAULT_QA_OPTIONS
 from .audio import wav_info
 from .core import (
     CONTRACT,
@@ -14,6 +15,7 @@ from .core import (
     DEFAULT_SAMPLE_RATE,
     DEFAULT_SGLANG_PIP_SPEC,
     GGUF_SPECS,
+    HAAS_ASR_SPECS,
     digest,
     identifier,
 )
@@ -51,6 +53,7 @@ ALLOWED_SETTINGS_KEYS = {
     "voices",
     "textOptions",
     "engineOptions",
+    "qaOptions",
 }
 
 ALLOWED_SEGMENT_KEYS = {
@@ -316,6 +319,41 @@ def build_plan(
                 "git URL を指定する場合はブランチ名(main等)ではなく 40桁コミットSHA または vX.Y.Z タグで固定してください",
                 code="E_SETTINGS",
             )
+
+    # ASR QA guardrail options validation (`qaOptions`)
+    raw_qa = cfg.get("qaOptions") if cfg.get("qaOptions") is not None else {}
+    if not isinstance(raw_qa, dict):
+        error("qaOptions", "オブジェクトが必要です", code="E_SETTINGS")
+        raw_qa = {}
+    unknown_qa = set(raw_qa.keys()) - set(DEFAULT_QA_OPTIONS.keys())
+    for k in sorted(unknown_qa):
+        error(f"qaOptions.{k}", "未対応のQAオプションです", code="E_SETTINGS")
+    qa = {**DEFAULT_QA_OPTIONS, **raw_qa}
+    for bkey_qa in ("enabled", "strict"):
+        if type(qa[bkey_qa]) is not bool:
+            error(f"qaOptions.{bkey_qa}", "真偽値が必要です", code="E_SETTINGS")
+    if not isinstance(qa["asrQuant"], str) or qa["asrQuant"] not in HAAS_ASR_SPECS:
+        error(
+            "qaOptions.asrQuant",
+            f"未対応のASR量子化です: {qa['asrQuant']!r} (対応: {sorted(HAAS_ASR_SPECS)})",
+            code="E_SETTINGS",
+        )
+    if not isinstance(qa["device"], str) or qa["device"] not in ALLOWED_ASR_DEVICES:
+        error(
+            "qaOptions.device",
+            f"device は {sorted(ALLOWED_ASR_DEVICES)} のいずれかを指定してください: {qa['device']!r}",
+            code="E_SETTINGS",
+        )
+    if type(qa["maxAttempts"]) is not int or not (1 <= qa["maxAttempts"] <= 6):
+        error("qaOptions.maxAttempts", "1〜6の整数が必要です", code="E_SETTINGS")
+    if not _is_finite_num(qa["cerThreshold"]) or not (0.05 <= float(qa["cerThreshold"]) <= 1.0):
+        error("qaOptions.cerThreshold", "0.05〜1.0 の有限数値が必要です", code="E_SETTINGS")
+    else:
+        qa["cerThreshold"] = float(qa["cerThreshold"])
+    if not _is_finite_num(qa["tailDropRatio"]) or not (0.10 <= float(qa["tailDropRatio"]) <= 0.80):
+        error("qaOptions.tailDropRatio", "0.10〜0.80 の有限数値が必要です", code="E_SETTINGS")
+    else:
+        qa["tailDropRatio"] = float(qa["tailDropRatio"])
 
     # Scenario validation (schema_version 1 or 2)
     if not isinstance(scenario, dict):
@@ -721,6 +759,8 @@ def build_plan(
                 "speaker_id": spk_id,
                 "pause_after_ms": pause_ms,
                 "spoken_chars": spoken_length(resolved_text),
+                "qa_expected_text": strip_inline_tags(resolved_text),
+                "qa_inline_tags": find_inline_brackets(resolved_text),
                 "request": req,
                 "fingerprint": digest(
                     {
@@ -773,6 +813,7 @@ def build_plan(
             "pause": cfg["pause"],
             "blankLinePauseMs": cfg["blankLinePauseMs"],
             "engineOptions": eo,
+            "qaOptions": qa,
         },
         "voices": normalized_voices,
         "requests": speech_rows,

@@ -20,6 +20,7 @@ if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
 import yomibuta_generate
+from yomibuta_cli import asr_qa
 from yomibuta_cli.audio import assemble_wavs, pack_segments_zip, wav_info
 from yomibuta_cli.core import CONTRACT, atomic_json, file_hash, load_json
 from yomibuta_cli.plan import PlanError, build_plan
@@ -1005,7 +1006,8 @@ class TestCliRecoveryManifestAndStopSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             sc, st = self._write_scenario_and_settings(tmp)
-            plan = build_plan(load_json(sc), load_json(st))
+            st_doc = {**load_json(st), "qaOptions": {"enabled": False}}
+            plan = build_plan(load_json(sc), st_doc)
             job_dir = tmp / "job"
             plan_file = tmp / "plan_in.json"
             manifest_out = tmp / "manifest_out.json"
@@ -1233,6 +1235,461 @@ class TestVoiceKitAndInspectorHygiene(unittest.TestCase):
                 captured_bodies[0]["references"][0]["audio_path"],
                 captured_bodies[1]["references"][0]["audio_path"],
             )
+
+
+class TestHaasAsrQaGuardrail(unittest.TestCase):
+    def _base_scenario(self) -> dict:
+        return {
+            "schema_version": 2,
+            "speakers": {"narrator": {"name": "語り手", "kind": "narrator"}},
+            "segments": [
+                {
+                    "id": "t0010",
+                    "speaker_id": "narrator",
+                    "text": "窓の外では｜冷い《つめたい》雨が10分降り続いていた。",
+                    "tts_text": "[耳元で][囁き]窓の外では｜冷い《つめたい》雨が10分降り続いていた。[吐息]",
+                }
+            ],
+        }
+
+    def test_qa_options_validation_and_official_binary_staging(self):
+        sc = self._base_scenario()
+        plan = build_plan(sc, {"ttsEngine": "drama3"})
+        qa_cfg = plan["settings"]["qaOptions"]
+        self.assertTrue(qa_cfg["enabled"])
+        self.assertEqual(qa_cfg["asrQuant"], "Q8_0")
+        self.assertEqual(qa_cfg["device"], "cpu")
+        self.assertEqual(qa_cfg["maxAttempts"], 4)
+        self.assertFalse(qa_cfg["strict"])
+        row = plan["requests"][0]
+        self.assertEqual(row["qa_expected_text"], "窓の外ではつめたい雨が10分降り続いていた。")
+        self.assertEqual(row["qa_inline_tags"], ["[耳元で]", "[囁き]", "[吐息]"])
+
+        bad_qa_cases = [
+            {"unknownKey": 1},
+            {"enabled": "yes"},
+            {"strict": 1},
+            {"asrQuant": "Q2_K"},
+            {"device": "tpu"},
+            {"maxAttempts": True},
+            {"maxAttempts": 0},
+            {"maxAttempts": 7},
+            {"cerThreshold": 0.01},
+            {"cerThreshold": 1.5},
+            {"tailDropRatio": 0.05},
+            {"tailDropRatio": 0.95},
+        ]
+        for bad_qa in bad_qa_cases:
+            with self.assertRaises(PlanError) as ctx:
+                build_plan(sc, {"ttsEngine": "drama3", "qaOptions": bad_qa})
+            self.assertIn("E_SETTINGS", str(ctx.exception))
+
+        # Verify yomibuta_generate uploads speech binary on backend='official' when QA is enabled, and skips when disabled
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sc_path = tmp / "sc.json"
+            st_qa_on = tmp / "st_on.json"
+            st_qa_off = tmp / "st_off.json"
+            atomic_json(sc_path, sc)
+            atomic_json(st_qa_on, {"ttsEngine": "drama3", "backend": "official", "qaOptions": {"enabled": True}})
+            atomic_json(st_qa_off, {"ttsEngine": "drama3", "backend": "official", "qaOptions": {"enabled": False}})
+            fake_bin = tmp / "fake_speech.gz"
+            fake_bin.write_bytes(b"FAKE_GZ")
+
+            uploaded_targets: list[str] = []
+
+            def fake_upload(_sess, _local, remote_target, _work):
+                uploaded_targets.append(remote_target)
+                return 0
+
+            def fake_colab(args, *, check=True, timeout=None):
+                if args[0] == "download":
+                    out_manifest = Path(args[4])
+                    inv = load_json(out_manifest.parent / "invocation.json")
+                    atomic_json(
+                        out_manifest,
+                        {
+                            "contract": CONTRACT,
+                            "job_id": inv["job"],
+                            "nonce": inv["nonce"],
+                            "plan_signature": inv["plan_signature"],
+                            "status": "failed",
+                            "warnings": [],
+                        },
+                    )
+                if args[0] == "exec":
+                    return subprocess.CompletedProcess(["colab", *args], 1)
+                return subprocess.CompletedProcess(["colab", *args], 0)
+
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/colab"),
+                mock.patch.object(yomibuta_generate, "PREBUILT_BINARY_SHA256", file_hash(fake_bin)),
+                mock.patch.object(yomibuta_generate, "_upload_file_or_chunked", side_effect=fake_upload),
+                mock.patch.object(yomibuta_generate, "_run_colab", side_effect=fake_colab),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                yomibuta_generate.main(
+                    [
+                        "--scenario", str(sc_path),
+                        "--settings", str(st_qa_on),
+                        "--session", "s1",
+                        "--job", "j1",
+                        "--out", str(tmp / "out_on"),
+                        "--prebuilt-bin", str(fake_bin),
+                    ]
+                )
+                # Official backend no longer needs the 81MB CUDA speech binary; ASR fetches its own 6MB portable CPU build
+                self.assertFalse(any("speech_cuda" in t for t in uploaded_targets))
+
+                uploaded_targets.clear()
+                yomibuta_generate.main(
+                    [
+                        "--scenario", str(sc_path),
+                        "--settings", str(st_qa_off),
+                        "--session", "s1",
+                        "--job", "j2",
+                        "--out", str(tmp / "out_off"),
+                        "--prebuilt-bin", str(fake_bin),
+                    ]
+                )
+                self.assertFalse(any("speech_cuda" in t for t in uploaded_targets))
+
+    def test_asr_qa_normalization_flags_and_short_utterance_exemption(self):
+        # Simulated phonetic mapper for offline deterministic kanji->kana equivalence testing
+        kanji_map = {
+            "窓の外では": "マドノソトデワ",
+            "冷たい": "ツメタイ",
+            "雨が": "アメガ",
+            "十分": "ジュウフン",
+            "分": "フン",
+            "降り続いていた": "フリツズイテイタ",
+            "落ち着いた明瞭な声の成人女性": "オチツイタメイリョウナコエノセイジンジョセイ",
+            "耳元で": "ミミモトデ",
+            "囁き": "ササヤキ",
+        }
+
+        def fake_reading(s: str) -> str:
+            out = s
+            for k, v in kanji_map.items():
+                out = out.replace(k, v)
+            return out
+
+        # 1. Kanji vs ruby-expanded kana + Arabic digits vs kanji numbers + punctuation differences -> 0.0 CER!
+        ok_ev = asr_qa.evaluate_qa(
+            "窓の外ではつめたい雨が10分降り続いていた。",
+            "「窓の外では、冷たい雨が十分降り続いていた！」",
+            inline_tags=["[耳元で]", "[囁き]"],
+            caption="落ち着いた明瞭な声の成人女性",
+            reading_fn=fake_reading,
+            use_janome=False,
+        )
+        self.assertTrue(ok_ev["passed"])
+        self.assertEqual(ok_ev["reading_cer"], 0.0)
+        self.assertEqual(ok_ev["flags"], [])
+
+        # 2. Empty speech
+        emp_ev = asr_qa.evaluate_qa(
+            "窓の外ではつめたい雨が10分降り続いていた。",
+            "   ",
+            reading_fn=fake_reading,
+            use_janome=False,
+        )
+        self.assertIn("empty_speech", emp_ev["flags"])
+
+        # 3. Tail drop (early EOS cutoff mid-sentence)
+        tail_ev = asr_qa.evaluate_qa(
+            "マドノソトデワツメタイアメガフリツズイテイタ",
+            "マドノソトデワツメタイ",
+            use_janome=False,
+        )
+        self.assertIn("tail_drop", tail_ev["flags"])
+
+        # 4. Head drop (swallowed opening phrase)
+        head_ev = asr_qa.evaluate_qa(
+            "マドノソトデワツメタイアメガフリツズイテイタ",
+            "ツメタイアメガフリツズイテイタ",
+            use_janome=False,
+        )
+        self.assertIn("head_drop", head_ev["flags"])
+
+        # 5. Repetition loop (3x consecutive phrase stutter)
+        rep_ev = asr_qa.evaluate_qa(
+            "マドノソトデワツメタイアメガフル",
+            "マドノソトマドノソトマドノソトデワツメタイアメガフル",
+            use_janome=False,
+        )
+        self.assertIn("repetition_loop", rep_ev["flags"])
+
+        # 6. Prompt / inline-tag leak (speaking `[囁き]` or style caption aloud)
+        leak_tag_ev = asr_qa.evaluate_qa(
+            "マドノソトデワツメタイアメガフル",
+            "ササヤキマドノソトデワツメタイアメガフル",
+            inline_tags=["[囁き]"],
+            reading_fn=fake_reading,
+            use_janome=False,
+        )
+        self.assertIn("prompt_leak", leak_tag_ev["flags"])
+
+        leak_cap_ev = asr_qa.evaluate_qa(
+            "マドノソトデワツメタイアメガフル",
+            "セイジンジョセイマドノソトデワツメタイアメガフル",
+            caption="落ち着いた明瞭な声の成人女性",
+            reading_fn=fake_reading,
+            use_janome=False,
+        )
+        self.assertIn("prompt_leak", leak_cap_ev["flags"])
+
+        # 7. Very short interjection (<= 3 moras) is exempt from CER / tail_drop false positives
+        short_ev = asr_qa.evaluate_qa("うん。", "んー", use_janome=False)
+        self.assertTrue(short_ev["passed"])
+        self.assertEqual(short_ev["flags"], [])
+
+        # 8. Long-vowel phonetic equivalence (とうきょう / トーキョー, せんせい / センセー) -> 0.0 CER
+        lv_ev = asr_qa.evaluate_qa("とうきょうのせんせい", "トーキョーのセンセー", use_janome=False)
+        self.assertTrue(lv_ev["passed"])
+        self.assertEqual(lv_ev["reading_cer"], 0.0)
+
+    def test_remote_worker_asr_qa_retry_best_take_warning_and_strict_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            scenario = {
+                "schema_version": 2,
+                "speakers": {"narrator": {"name": "語り手", "kind": "narrator"}},
+                "segments": [
+                    {"id": "t0010", "speaker_id": "narrator", "text": "シンヤノトショカンワシズカデページヲメクルオトガヒビク"},
+                    {"id": "t0020", "speaker_id": "narrator", "text": "マドノソトデワツメタイアメガフリツズイテイタ"},
+                ],
+            }
+            settings = {
+                "ttsEngine": "drama3",
+                "backend": "speech_cpp_gguf",
+                "quant": "IQ3_XXS",
+                "voiceMode": "design",
+                "baseCaption": "オチツイタメイリョウナコエノジョセイ",
+                "seed": 100,
+                "qaOptions": {"enabled": True, "maxAttempts": 4, "strict": False},
+            }
+            plan = build_plan(scenario, settings)
+            job_dir = tmp / "job_qa"
+            plan_file = tmp / "plan_qa.json"
+            manifest_out = tmp / "manifest_qa.json"
+            atomic_json(plan_file, plan)
+
+            # Distinct frame counts per attempt so we can verify exact winning candidate WAV!
+            attempt_frames: list[int] = []
+
+            def fake_cli_synth(speech_bin, model_path, voice_files, prompt, voice_profile, seed, eo, out_wav, deadline):
+                frames = 44100 * 5 + len(attempt_frames) * 100
+                attempt_frames.append(frames)
+                _make_wav(out_wav, frames=frames, sr=44100)
+                return True, False
+
+            # t0010: attempt 0 fails (tail_drop), attempt 1 passes cleanly!
+            # t0020: all 4 attempts fail:
+            #   attempt 0 (call idx 2): prompt_leak (fatal tier)
+            #   attempt 1 (call idx 3): tail_drop (severe tier)
+            #   attempt 2 (call idx 4): mild high_cer (~0.41, best candidate!)
+            #   attempt 3 (call idx 5): worse high_cer (~0.77)
+            asr_outputs = iter(
+                [
+                    "シンヤノトショカンワ",  # t0010 try 0 -> tail_drop
+                    "シンヤノトショカンワシズカデページヲメクルオトガヒビク",  # t0010 try 1 -> pass!
+                    "オチツイタメイリョウナコエノジョセイマドノソトデワツメタイアメガフリツズイテイタ",  # t0020 try 0 -> prompt_leak
+                    "マドノソトデワ",  # t0020 try 1 -> tail_drop
+                    "マドノソトニワシロイユキガシズカニツズイテイタ",  # t0020 try 2 -> high_cer (~0.45, no head/tail drop) -> WINNER
+                    "ゼンゼンチガウデタラメナブンショウデスヨ",  # t0020 try 3 -> high_cer (~0.82)
+                ]
+            )
+
+            env_vars = {
+                "YOMIBUTA_RUNTIME_ROOT": str(tmp / "rt"),
+                "YOMIBUTA_REMOTE_JOB_DIR": str(job_dir),
+                "YOMIBUTA_REMOTE_JOB_ID": "job_qa",
+                "YOMIBUTA_REMOTE_NONCE": "nonce_qa_1",
+                "YOMIBUTA_REMOTE_PLAN": str(plan_file),
+                "YOMIBUTA_REMOTE_MANIFEST": str(manifest_out),
+                "YOMIBUTA_REMOTE_ARTIFACT_PREFIX": str(tmp / "dl_qa"),
+                "YOMIBUTA_REMOTE_TIMEOUT": "120",
+            }
+
+            with (
+                mock.patch.dict(os.environ, env_vars, clear=False),
+                mock.patch.object(remote_worker, "_ensure_speech_binary", return_value=tmp / "speech"),
+                mock.patch.object(remote_worker, "_ensure_gguf_model", return_value=tmp / "m.gguf"),
+                mock.patch.object(remote_worker, "ensure_asr_speech_binary", return_value=tmp / "asr_speech"),
+                mock.patch.object(remote_worker, "ensure_haas_model", return_value=tmp / "haas.gguf"),
+                mock.patch.object(remote_worker, "ensure_janome_installed", return_value=False),
+                mock.patch.object(remote_worker, "_prepare_voice_profiles", return_value={}),
+                mock.patch.object(remote_worker._ResidentSpeechServer, "start", return_value=False),
+                mock.patch.object(asr_qa.ResidentAsrServer, "start", return_value=True),
+                mock.patch.object(asr_qa.ResidentAsrServer, "is_alive", return_value=True),
+                mock.patch.object(asr_qa.ResidentAsrServer, "transcribe", side_effect=lambda *a, **k: next(asr_outputs)),
+                mock.patch.object(remote_worker, "_synthesize_cli", side_effect=fake_cli_synth) as synth_mock,
+            ):
+                rc = remote_worker.main()
+                self.assertEqual(rc, 0)
+                self.assertEqual(synth_mock.call_count, 6)  # 2 for t0010 + 4 for t0020
+                mf = load_json(manifest_out)
+                self.assertEqual(mf["environment"]["asr_qa_model"], "haas.gguf")
+                t1, t2 = mf["takes"]
+                self.assertEqual(t1["attempts"], 2)
+                self.assertTrue(t1["qa"]["passed"])
+                self.assertEqual(t2["attempts"], 4)
+                self.assertFalse(t2["qa"]["passed"])
+                # Attempt 2 of t0020 (global call index 4 -> frames = 44100*5 + 400) must win!
+                self.assertEqual(t2["frames"], 44100 * 5 + 400)
+                self.assertEqual(len(mf["warnings"]), 1)
+                self.assertEqual(mf["warnings"][0]["code"], "W_ASR_QA_MISMATCH")
+                self.assertEqual(mf["warnings"][0]["segment_id"], "t0020")
+
+                # Resume with strict=False reuses both takes (0 synthesis calls) and restores W_ASR_QA_MISMATCH!
+                atomic_json(plan_file, plan)
+                synth_mock.reset_mock()
+                rc_resume = remote_worker.main()
+                self.assertEqual(rc_resume, 0)
+                self.assertEqual(synth_mock.call_count, 0)
+                mf_resume = load_json(manifest_out)
+                self.assertEqual(mf_resume["warnings"][0]["code"], "W_ASR_QA_MISMATCH")
+
+            # Re-running with strict=True reuses passing t0010, re-synthesizes failed t0020, and fails the job if still unpassing!
+            strict_plan = build_plan(
+                scenario,
+                {**settings, "qaOptions": {"enabled": True, "maxAttempts": 2, "strict": True}},
+            )
+            atomic_json(plan_file, strict_plan)
+            strict_asr = iter(["マドノソト", "マドノソト"])
+            with (
+                mock.patch.dict(os.environ, env_vars, clear=False),
+                mock.patch.object(remote_worker, "_ensure_speech_binary", return_value=tmp / "speech"),
+                mock.patch.object(remote_worker, "_ensure_gguf_model", return_value=tmp / "m.gguf"),
+                mock.patch.object(remote_worker, "ensure_asr_speech_binary", return_value=tmp / "asr_speech"),
+                mock.patch.object(remote_worker, "ensure_haas_model", return_value=tmp / "haas.gguf"),
+                mock.patch.object(remote_worker, "ensure_janome_installed", return_value=False),
+                mock.patch.object(remote_worker, "_prepare_voice_profiles", return_value={}),
+                mock.patch.object(remote_worker._ResidentSpeechServer, "start", return_value=False),
+                mock.patch.object(asr_qa.ResidentAsrServer, "start", return_value=True),
+                mock.patch.object(asr_qa.ResidentAsrServer, "is_alive", return_value=True),
+                mock.patch.object(asr_qa.ResidentAsrServer, "transcribe", side_effect=lambda *a, **k: next(strict_asr)),
+                mock.patch.object(remote_worker, "_synthesize_cli", side_effect=fake_cli_synth) as synth_strict,
+            ):
+                rc_strict = remote_worker.main()
+                self.assertEqual(rc_strict, 1)
+                self.assertEqual(synth_strict.call_count, 2)  # t0010 reused (0) + t0020 retried 2 times (2)
+                mf_strict = load_json(manifest_out)
+                self.assertEqual(mf_strict["status"], "failed")
+                self.assertIn("ASR QA", mf_strict["errors"][0]["error"])
+
+    def test_resident_asr_server_multipart_and_cli_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            wav_p = tmp / "u.wav"
+            _make_wav(wav_p, frames=4410, sr=44100)
+            body, ctype = asr_qa._encode_multipart_wav(wav_p)
+            self.assertIn("multipart/form-data; boundary=", ctype)
+            self.assertIn(b'name="response_format"', body)
+            self.assertIn(b'name="file"; filename="u.wav"', body)
+
+            srv = asr_qa.ResidentAsrServer(tmp / "speech", tmp / "haas.gguf", "cpu", tmp / "asr.log")
+            srv.proc = mock.Mock()
+            srv.proc.poll.return_value = None
+
+            class _Resp:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return json.dumps({"text": "窓の外では冷たい雨が降っていた。"}, ensure_ascii=False).encode("utf-8")
+
+            with mock.patch("urllib.request.urlopen", return_value=_Resp()):
+                txt = srv.transcribe(wav_p, lambda cap: cap)
+            self.assertEqual(txt, "窓の外では冷たい雨が降っていた。")
+
+            # CLI fallback
+            fake_cp = subprocess.CompletedProcess(["speech"], 0, stdout="CLI認識結果です。\n", stderr="")
+            with mock.patch("subprocess.run", return_value=fake_cp):
+                cli_txt = asr_qa.transcribe_cli(tmp / "speech", tmp / "haas.gguf", "cpu", wav_p, lambda cap: cap)
+            self.assertEqual(cli_txt, "CLI認識結果です。")
+
+    def test_ensure_haas_model_download_symlink_reuse_and_sha_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cached = tmp / "hf_cache" / "Haas-616M-ja-v1.0-Q8_0.gguf"
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            cached.write_bytes(b"FAKE_HAAS_GGUF_WEIGHTS")
+            good_sha = file_hash(cached)
+            rt = tmp / "rt"
+            fake_specs = {
+                "Q8_0": {
+                    "repo": "sakasegawa/Haas-ja-v1.0-GGUF",
+                    "gguf_file": "Haas-616M-ja-v1.0-Q8_0.gguf",
+                    "gguf_sha256": good_sha,
+                }
+            }
+            fake_hf = mock.Mock()
+            fake_hf.hf_hub_download.return_value = str(cached)
+            with (
+                mock.patch.object(asr_qa, "HAAS_ASR_SPECS", fake_specs),
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}),
+            ):
+                p1 = asr_qa.ensure_haas_model(rt, "Q8_0")
+                self.assertTrue(p1.is_symlink())
+                self.assertEqual(p1.read_bytes(), b"FAKE_HAAS_GGUF_WEIGHTS")
+                self.assertEqual(fake_hf.hf_hub_download.call_count, 1)
+
+                # Second call reuses verified symlink without re-downloading
+                p2 = asr_qa.ensure_haas_model(rt, "Q8_0")
+                self.assertEqual(p2, p1)
+                self.assertEqual(fake_hf.hf_hub_download.call_count, 1)
+
+            # Corrupted SHA-256 must raise RuntimeError
+            bad_specs = {"Q8_0": {**fake_specs["Q8_0"], "gguf_sha256": "0" * 64}}
+            with (
+                mock.patch.object(asr_qa, "HAAS_ASR_SPECS", bad_specs),
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "SHA256"):
+                    asr_qa.ensure_haas_model(tmp / "rt_bad", "Q8_0")
+
+            # Also verify portable CPU speech binary download, SHA-256 check, extraction, and cache reuse
+            import zipfile
+
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, "w") as zf:
+                zf.writestr("speech-0.11.2/speech", b"#!/bin/sh\necho ok\n")
+                zf.writestr("speech-0.11.2/libspeech.so", b"ELF_FAKE")
+            zip_bytes = zip_buf.getvalue()
+            zip_file = tmp / "cpu.zip"
+            zip_file.write_bytes(zip_bytes)
+            zip_sha = file_hash(zip_file)
+
+            class _ZipResp:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return zip_bytes
+
+            with (
+                mock.patch.object(asr_qa, "ASR_SPEECH_CPU_ZIP_SHA256", zip_sha),
+                mock.patch("urllib.request.urlopen", return_value=_ZipResp()) as dl_mock,
+            ):
+                b1 = asr_qa.ensure_asr_speech_binary(rt, lambda cap: cap)
+                self.assertTrue(b1.is_file())
+                self.assertTrue((b1.parent / "libspeech.so").is_file())
+                self.assertEqual(dl_mock.call_count, 1)
+                b2 = asr_qa.ensure_asr_speech_binary(rt, lambda cap: cap)
+                self.assertEqual(b2, b1)
+                self.assertEqual(dl_mock.call_count, 1)
 
 
 if __name__ == "__main__":

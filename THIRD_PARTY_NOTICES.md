@@ -27,8 +27,11 @@ Built with Fish Audio.
 - ベースモデル・日本語特化モデル:
   - `fishaudio/s2-pro` (39 AI, INC. / Fish Audio)
   - `Aratako/Drama-3-Japanese` (https://huggingface.co/Aratako/Drama-3-Japanese) — `prompts/TAG_LIST.md` を含む
-- GGUF 量子化モデル:
+- TTS GGUF 量子化モデル:
   - `StudioYebisu-ship-it/Drama-3-Japanese-speech-cpp-gguf` (https://huggingface.co/StudioYebisu-ship-it/Drama-3-Japanese-speech-cpp-gguf)
-- **適用ライセンス**: **Fish Audio Community License 1.0**（**非商用の研究および個人利用に限定**。商用利用には別途 39 AI, INC. とのライセンス契約が必要です）。
+- **TTS モデル適用ライセンス**: **Fish Audio Community License 1.0**（**非商用の研究および個人利用に限定**。商用利用には別途 39 AI, INC. とのライセンス契約が必要です）。
+- 誤出力検知（ASR QA）用モデル（非同梱・Colab 実行時取得）:
+  - 原モデル: `third-intelligence/Haas-ja-v1.0` (https://huggingface.co/third-intelligence/Haas-ja-v1.0) — **Apache License 2.0**
+  - GGUF 変換モデル: `sakasegawa/Haas-ja-v1.0-GGUF` (https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF) — **Apache License 2.0**
 
 コード・バイナリ・モデル重み・生成音声を同一のライセンス条件と混同せず、必ず各配布元の最新の `LICENSE` および `NOTICE` を確認してください。
