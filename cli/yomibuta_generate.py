@@ -7,6 +7,8 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -31,9 +33,111 @@ from yomibuta_cli.plan import PlanError, build_plan
 UPLOAD_CHUNK_BYTES = 15 * 1024 * 1024  # Safe under Jupyter Contents API limits
 
 
+_COLAB_CONN_LOST_MARKERS = (
+    "RuntimeError: Connection was lost.",
+    "ConnectionClosedError",
+)
+_WORKER_STARTED_MARKERS = ("PROGRESS ", "YOMIBUTA_STATUS ")
+
+
+def _run_colab_exec_monitored(
+    cmd: list[str],
+    *,
+    check: bool,
+    timeout: int | None,
+    max_retries: int = 2,
+) -> subprocess.CompletedProcess:
+    """Run `colab exec` while watching stderr for WebSocket disconnect hangs and retrying pre-start drops."""
+    last_rc = 1
+    for attempt in range(max_retries + 1):
+        if attempt > 0:
+            print(
+                f"WARNING colab exec WebSocket disconnected before worker start; retrying ({attempt}/{max_retries})...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(2.0)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        saw_conn_lost = threading.Event()
+        saw_worker_started = threading.Event()
+
+        def _pump(stream, dest, check_disconnect: bool) -> None:
+            if stream is None:
+                return
+            try:
+                for line in stream:
+                    dest.write(line)
+                    dest.flush()
+                    if any(m in line for m in _WORKER_STARTED_MARKERS):
+                        saw_worker_started.set()
+                    if check_disconnect and any(m in line for m in _COLAB_CONN_LOST_MARKERS):
+                        saw_conn_lost.set()
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, False), daemon=True)
+        t_err = threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, True), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        killed_for_disconnect = False
+        while proc.poll() is None:
+            if saw_conn_lost.is_set():
+                # Give colab CLI a brief moment to exit naturally; if it hangs, kill immediately
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                killed_for_disconnect = True
+                break
+            if deadline is not None and time.monotonic() > deadline:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+            time.sleep(0.2)
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        last_rc = proc.returncode if proc.returncode is not None else 1
+
+        if last_rc != 0 and (killed_for_disconnect or saw_conn_lost.is_set()) and (not saw_worker_started.is_set()):
+            if attempt < max_retries:
+                continue
+        break
+
+    if check and last_rc != 0:
+        raise subprocess.CalledProcessError(last_rc, cmd)
+    return subprocess.CompletedProcess(cmd, last_rc)
+
+
 def _run_colab(args: list[str], *, check: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess:
     cmd = ["colab", *args]
     print("+", " ".join(cmd), flush=True)
+    if args and args[0] == "exec":
+        return _run_colab_exec_monitored(cmd, check=check, timeout=timeout)
     return subprocess.run(cmd, check=check, timeout=timeout)
 
 
@@ -358,6 +462,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gpu", default="T4", help="Colab GPU type (default: T4)")
     parser.add_argument("--prebuilt-bin", type=Path, default=REPO_ROOT / "bin" / PREBUILT_BINARY_NAME)
     parser.add_argument("--skip-binary-upload", action="store_true", help="Reuse prebuilt binary already on session")
+    parser.add_argument(
+        "--skip-voice-upload",
+        action="store_true",
+        help="Reuse cached .voice.gguf profiles already on session without re-uploading reference WAVs (speech_cpp_gguf only)",
+    )
     parser.add_argument("--stop-after-download", action="store_true", help="Stop Colab runtime when finished (also stops on error unless --keep-on-error)")
     parser.add_argument("--keep-on-error", action="store_true", help="Keep Colab runtime alive on error for --recover or inspection")
     parser.add_argument("--timeout", type=int, default=1800)
@@ -401,6 +510,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("実行時には --session, --job, --out が必要です")
     if args.timeout < 30:
         print("INPUT_ERROR: --timeout には 30 秒以上を指定してください", file=sys.stderr)
+        return 2
+    if args.skip_voice_upload and plan["settings"]["backend"] != "speech_cpp_gguf":
+        print("INPUT_ERROR: --skip-voice-upload は speech_cpp_gguf（.voice.gguf キャッシュ）専用です", file=sys.stderr)
         return 2
     try:
         identifier(args.session, "session", 60)
@@ -488,15 +600,16 @@ def main(argv: list[str] | None = None) -> int:
             if r["request"].get("voice_profile") and r["request"]["voice_profile"] != "none"
         }
         voice_parts: dict[str, int] = {}
-        for profile, clips in (plan.get("voices") or {}).items():
-            if profile not in used_profiles:
-                continue
-            for idx, clip in enumerate(clips):
-                key = f"{profile}_{idx}"
-                remote_wav = f"/content/yomibuta_{args.job}_voice_{key}.wav"
-                parts = _upload_file_or_chunked(args.session, Path(clip["wav"]), remote_wav, out_dir)
-                if parts > 0:
-                    voice_parts[key] = parts
+        if not args.skip_voice_upload:
+            for profile, clips in (plan.get("voices") or {}).items():
+                if profile not in used_profiles:
+                    continue
+                for idx, clip in enumerate(clips):
+                    key = f"{profile}_{idx}"
+                    remote_wav = f"/content/yomibuta_{args.job}_voice_{key}.wav"
+                    parts = _upload_file_or_chunked(args.session, Path(clip["wav"]), remote_wav, out_dir)
+                    if parts > 0:
+                        voice_parts[key] = parts
 
         _write_remote_bootstrap(
             bootstrap_local,

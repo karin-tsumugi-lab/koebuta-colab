@@ -48,7 +48,11 @@ from yomibuta_cli.core import (
     file_hash,
     load_json,
 )
-from yomibuta_cli.drama3_tags import find_inline_brackets, strip_inline_tags
+from yomibuta_cli.drama3_tags import (
+    find_inline_brackets,
+    strip_inline_tags,
+    strip_mid_utterance_inline_tags,
+)
 
 OUT_CHUNK_BYTES = 40 * 1024 * 1024  # 40 MiB per download chunk
 MAX_SAFE_SEED = 9007199254740991
@@ -780,6 +784,7 @@ class _AsrQaSession:
             caption=str(req.get("caption") or ""),
             cer_threshold=float(self.qa_opts["cerThreshold"]),
             tail_drop_ratio=float(self.qa_opts["tailDropRatio"]),
+            asmr_relax=bool(self.qa_opts.get("asmrRelax", False)),
         )
         return {
             "passed": bool(ev["passed"]),
@@ -811,6 +816,7 @@ def _run_utterance_with_retries(
     spoken_chars = int(row["spoken_chars"])
     min_expected_sec = round(spoken_chars * 0.12, 3) if spoken_chars >= 6 else 0.0
     qa_enabled = asr_session is not None and bool((qa_opts or {}).get("enabled", False))
+    auto_repair_td = qa_enabled and bool((qa_opts or {}).get("autoRepairTailDrop", True))
     max_attempts = int(qa_opts["maxAttempts"]) if (qa_enabled and qa_opts) else 3
 
     best_wav_bytes: bytes | None = None
@@ -821,11 +827,25 @@ def _run_utterance_with_retries(
     best_qa: dict | None = None
     best_rank: tuple[int, int, int, float, float] | None = None
     attempts_used = 0
+    tail_drop_streak = 0
     warnings: list[dict] = []
 
     for attempt in range(max_attempts):
         attempts_used = attempt + 1
         try_seed = (int(req["seed"]) + attempt * 9973) % (MAX_SAFE_SEED + 1)
+        repair_hint: dict | None = None
+        if auto_repair_td and tail_drop_streak >= 2:
+            repaired_prompt = strip_mid_utterance_inline_tags(req["prompt"])
+            repair_hint = {
+                "prompt": repaired_prompt if repaired_prompt != req["prompt"] else req["prompt"],
+                "stripped_mid_tags": repaired_prompt != req["prompt"],
+                "max_pause_frames": 54,
+            }
+            print(
+                f"PROGRESS [{idx}/{total}] Applying tail_drop auto-repair for {sid} "
+                f"(stripped_mid_tags={repair_hint['stripped_mid_tags']}, max_pause_frames=54)...",
+                flush=True,
+            )
         t0 = time.monotonic()
         if attempt == 0:
             print(f"PROGRESS [{idx}/{total}] Synthesizing {sid} ({spoken_chars} chars)...", flush=True)
@@ -836,7 +856,11 @@ def _run_utterance_with_retries(
             )
 
         tmp_wav = audio_dir / f"{sid}_try{attempt}.wav"
-        attempt_res = attempt_fn(attempt, try_seed, tmp_wav)
+        attempt_res = (
+            attempt_fn(attempt, try_seed, tmp_wav, repair_hint)
+            if repair_hint is not None
+            else attempt_fn(attempt, try_seed, tmp_wav)
+        )
         if isinstance(attempt_res, tuple):
             used_mode, cli_hit_max = attempt_res
         else:
@@ -860,6 +884,12 @@ def _run_utterance_with_retries(
         qa_res: dict | None = None
         if qa_enabled and asr_session is not None:
             qa_res = asr_session.inspect_wav(row, tmp_wav, deadline)
+            if repair_hint is not None:
+                qa_res["auto_repaired_tail_drop"] = True
+            if "tail_drop" in (qa_res.get("flags") or ()):
+                tail_drop_streak += 1
+            else:
+                tail_drop_streak = 0
             if not qa_res["passed"]:
                 print(
                     f"WARNING {sid} (attempt {attempts_used}/{max_attempts}): "
@@ -963,6 +993,21 @@ def _load_saved_takes(
         return {}
 
 
+def _detect_gpu_name() -> str | None:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    return None
+
+
 def main() -> int:
     started_all = time.monotonic()
     remote_timeout = float(os.environ.get("YOMIBUTA_REMOTE_TIMEOUT", "1800") or "1800")
@@ -1018,6 +1063,9 @@ def main() -> int:
             "python": platform.python_version(),
             "backend": plan["settings"].get("backend", "speech_cpp_gguf"),
         }
+        gpu_name = _detect_gpu_name()
+        if gpu_name:
+            manifest["environment"]["gpu"] = gpu_name
         manifest["status"] = "running"
         _flush_manifest()
 
@@ -1119,9 +1167,15 @@ def main() -> int:
                     req = row["request"]
                     clips_for_req = staged_refs.get(req["voice_profile"], []) if req["voice_profile"] != "none" else []
 
-                    def _official_attempt(_attempt: int, try_seed: int, tmp_wav: Path) -> tuple[str | None, bool]:
+                    def _official_attempt(
+                        _attempt: int,
+                        try_seed: int,
+                        tmp_wav: Path,
+                        repair_hint: dict | None = None,
+                    ) -> tuple[str | None, bool]:
                         nonlocal official_restarts
-                        ok = official_srv.synthesize(req["prompt"], clips_for_req, tmp_wav, try_seed, deadline)
+                        use_prompt = str(repair_hint["prompt"]) if repair_hint and repair_hint.get("prompt") else req["prompt"]
+                        ok = official_srv.synthesize(use_prompt, clips_for_req, tmp_wav, try_seed, deadline)
                         if ok:
                             return "official", False
                         if not official_srv.is_healthy() and official_restarts < 1:
@@ -1207,8 +1261,20 @@ def main() -> int:
                     req = row["request"]
                     req_eo = req.get("engine_options") or eo
 
-                    def _gguf_attempt(_attempt: int, try_seed: int, tmp_wav: Path) -> tuple[str | None, bool]:
+                    def _gguf_attempt(
+                        _attempt: int,
+                        try_seed: int,
+                        tmp_wav: Path,
+                        repair_hint: dict | None = None,
+                    ) -> tuple[str | None, bool]:
                         nonlocal serve_disabled, serve_restarts
+                        use_prompt = str(repair_hint["prompt"]) if repair_hint and repair_hint.get("prompt") else req["prompt"]
+                        use_eo = req_eo
+                        if repair_hint and repair_hint.get("max_pause_frames"):
+                            use_eo = {
+                                **req_eo,
+                                "max_pause_frames": max(int(req_eo["max_pause_frames"]), int(repair_hint["max_pause_frames"])),
+                            }
                         if not serve_disabled and not server.is_alive():
                             if serve_restarts < 1:
                                 serve_restarts += 1
@@ -1217,7 +1283,7 @@ def main() -> int:
                             else:
                                 serve_disabled = True
                         if not serve_disabled and server.is_alive():
-                            if server.synthesize(req["prompt"], req["voice_profile"], tmp_wav, try_seed, deadline):
+                            if server.synthesize(use_prompt, req["voice_profile"], tmp_wav, try_seed, deadline):
                                 return "serve", False
                             # Server failed mid-request; stop it to free VRAM before CLI fallback
                             server.stop()
@@ -1227,10 +1293,10 @@ def main() -> int:
                             speech_bin,
                             model_path,
                             voice_files,
-                            req["prompt"],
+                            use_prompt,
                             req["voice_profile"],
                             try_seed,
-                            req_eo,
+                            use_eo,
                             tmp_wav,
                             deadline,
                         )

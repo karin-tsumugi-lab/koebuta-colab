@@ -20,6 +20,7 @@ if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
 import yomibuta_generate
+import yomibuta_merge
 from yomibuta_cli import asr_qa
 from yomibuta_cli.audio import assemble_wavs, pack_segments_zip, wav_info
 from yomibuta_cli.core import CONTRACT, atomic_json, file_hash, load_json
@@ -1690,6 +1691,370 @@ class TestHaasAsrQaGuardrail(unittest.TestCase):
                 b2 = asr_qa.ensure_asr_speech_binary(rt, lambda cap: cap)
                 self.assertEqual(b2, b1)
                 self.assertEqual(dl_mock.call_count, 1)
+
+
+class TestProductionReportImprovements(unittest.TestCase):
+    def test_mid_utterance_inline_tag_warning(self):
+        base = {
+            "schema_version": 2,
+            "speakers": {"narrator": {"name": "語り手", "kind": "narrator"}},
+            "segments": [
+                {
+                    "id": "t0010",
+                    "speaker_id": "narrator",
+                    "text": "ねえ、少しだけ声を落として、今の話を続けよう。",
+                    "tts_text": "[耳元で][囁き]ねえ、少しだけ声を落として、今の話を続けよう。",
+                },
+                {
+                    "id": "t0020",
+                    "speaker_id": "narrator",
+                    "text": "前半のセリフ。後半のセリフ。",
+                    "tts_text": "[耳元で][囁き]前半のセリフ。[吐息]後半のセリフ。",
+                },
+            ],
+        }
+        plan = build_plan(base, {"ttsEngine": "drama3"})
+        mid_warns = [d for d in plan["diagnostics"] if d["code"] == "W_MID_UTTERANCE_INLINE_TAG"]
+        self.assertEqual(len(mid_warns), 1)
+        self.assertEqual(mid_warns[0]["segment_id"], "t0020")
+        self.assertIn("[吐息]", mid_warns[0]["message"])
+
+    def test_colab_exec_disconnect_hang_retry_and_skip_voice_upload(self):
+        # 1. Pre-start WebSocket disconnect hang is killed and retried automatically
+        py = sys.executable
+        hang_script = (
+            "import sys, time; "
+            "sys.stderr.write('RuntimeError: Connection was lost.\\n'); sys.stderr.flush(); "
+            "time.sleep(30)"
+        )
+        ok_script = "import sys; print('PROGRESS started'); print('YOMIBUTA_STATUS complete'); sys.exit(0)"
+        mid_hang_script = (
+            "import sys, time; "
+            "print('PROGRESS [1/2] Synthesizing t0010...', flush=True); "
+            "sys.stderr.write('RuntimeError: Connection was lost.\\n'); sys.stderr.flush(); "
+            "time.sleep(30)"
+        )
+        calls = {"n": 0}
+        real_popen = subprocess.Popen
+
+        def fake_popen_prestart(_cmd, **kwargs):
+            calls["n"] += 1
+            code = hang_script if calls["n"] == 1 else ok_script
+            return real_popen([py, "-c", code], **kwargs)
+
+        with (
+            mock.patch.object(yomibuta_generate.subprocess, "Popen", side_effect=fake_popen_prestart),
+            mock.patch.object(yomibuta_generate.time, "sleep", return_value=None),
+            mock.patch("sys.stdout", io.StringIO()),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            res = yomibuta_generate._run_colab_exec_monitored(["colab", "exec"], check=False, timeout=20, max_retries=2)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(calls["n"], 2)
+
+        # 2. Mid-run disconnect kills hung process WITHOUT blindly retrying
+        mid_calls = {"n": 0}
+
+        def fake_popen_mid(_cmd, **kwargs):
+            mid_calls["n"] += 1
+            return real_popen([py, "-c", mid_hang_script], **kwargs)
+
+        with (
+            mock.patch.object(yomibuta_generate.subprocess, "Popen", side_effect=fake_popen_mid),
+            mock.patch.object(yomibuta_generate.time, "sleep", return_value=None),
+            mock.patch("sys.stdout", io.StringIO()),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            res_mid = yomibuta_generate._run_colab_exec_monitored(["colab", "exec"], check=False, timeout=20, max_retries=2)
+        self.assertNotEqual(res_mid.returncode, 0)
+        self.assertEqual(mid_calls["n"], 1)
+
+        # 3. --skip-voice-upload skips reference WAV uploads on speech_cpp_gguf and rejects official backend
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ref_wav = tmp / "ref.wav"
+            _make_wav(ref_wav, frames=4410, sr=44100)
+            sc = tmp / "sc.json"
+            st_gguf = tmp / "st_gguf.json"
+            st_off = tmp / "st_off.json"
+            atomic_json(
+                sc,
+                {
+                    "schema_version": 2,
+                    "speakers": {"narrator": {"name": "語り手", "kind": "narrator"}},
+                    "segments": [{"id": "t0010", "speaker_id": "narrator", "text": "テスト発話です。"}],
+                },
+            )
+            voices_cfg = {"narrator": [{"wav": "ref.wav", "transcript": "参照テキストです。"}]}
+            atomic_json(st_gguf, {"ttsEngine": "drama3", "backend": "speech_cpp_gguf", "voiceMode": "clone", "voices": voices_cfg})
+            atomic_json(st_off, {"ttsEngine": "drama3", "backend": "official", "voiceMode": "clone", "voices": voices_cfg})
+
+            with mock.patch("sys.stderr", io.StringIO()):
+                rc_bad = yomibuta_generate.main(
+                    [
+                        "--scenario", str(sc),
+                        "--settings", str(st_off),
+                        "--session", "s1",
+                        "--job", "j1",
+                        "--out", str(tmp / "o_bad"),
+                        "--skip-voice-upload",
+                    ]
+                )
+            self.assertEqual(rc_bad, 2)
+
+            uploaded: list[str] = []
+
+            def fake_up(_sess, _local, remote_target, _work):
+                uploaded.append(remote_target)
+                return 0
+
+            def fake_colab(args, *, check=True, timeout=None):
+                if args[0] == "exec":
+                    return subprocess.CompletedProcess(["colab", *args], 1)
+                if args[0] == "download":
+                    mf_p = Path(args[4])
+                    inv = load_json(mf_p.parent / "invocation.json")
+                    atomic_json(
+                        mf_p,
+                        {
+                            "contract": CONTRACT,
+                            "job_id": inv["job"],
+                            "nonce": inv["nonce"],
+                            "plan_signature": inv["plan_signature"],
+                            "status": "failed",
+                            "warnings": [],
+                        },
+                    )
+                return subprocess.CompletedProcess(["colab", *args], 0)
+
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/colab"),
+                mock.patch.object(yomibuta_generate, "_upload_file_or_chunked", side_effect=fake_up),
+                mock.patch.object(yomibuta_generate, "_run_colab", side_effect=fake_colab),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                yomibuta_generate.main(
+                    [
+                        "--scenario", str(sc),
+                        "--settings", str(st_gguf),
+                        "--session", "s1",
+                        "--job", "j2",
+                        "--out", str(tmp / "o_skip"),
+                        "--skip-binary-upload",
+                        "--skip-voice-upload",
+                    ]
+                )
+            self.assertFalse(any("_voice_" in u for u in uploaded))
+
+        # 4. _detect_gpu_name helper parses nvidia-smi output
+        fake_smi = subprocess.CompletedProcess(["nvidia-smi"], 0, stdout="Tesla T4, 15360 MiB\n", stderr="")
+        with mock.patch("subprocess.run", return_value=fake_smi):
+            self.assertEqual(remote_worker._detect_gpu_name(), "Tesla T4, 15360 MiB")
+
+    def test_yomibuta_merge_best_and_latest_policies_and_missing_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sc = tmp / "scenario.json"
+            st = tmp / "settings.json"
+            atomic_json(
+                sc,
+                {
+                    "schema_version": 2,
+                    "speakers": {"narrator": {"name": "語り手", "kind": "narrator"}},
+                    "segments": [
+                        {"id": "t0010", "speaker_id": "narrator", "text": "第一の発話です。", "pause_after_ms": 300},
+                        {"id": "t0020", "speaker_id": "narrator", "text": "第二の発話です。", "pause_after_ms": 500},
+                        {"id": "t0030", "speaker_id": "narrator", "text": "第三の発話です。", "pause_after_ms": 200},
+                    ],
+                },
+            )
+            atomic_json(st, {"ttsEngine": "drama3", "backend": "speech_cpp_gguf", "quant": "IQ3_XXS", "voiceMode": "design"})
+
+            def _make_run(name: str, items: list[tuple[str, int, dict]]) -> Path:
+                rdir = tmp / name
+                rdir.mkdir()
+                takes_meta = []
+                with zipfile.ZipFile(rdir / "segments.zip", "w") as zf:
+                    for sid, frames, qa_dict in items:
+                        fname = f"{sid}_{name}.wav"
+                        w = tmp / f"_src_{name}_{sid}.wav"
+                        _make_wav(w, frames=frames, sr=44100)
+                        wi = wav_info(w)
+                        zf.write(w, f"audio/{fname}")
+                        takes_meta.append(
+                            {
+                                "segment_id": sid,
+                                "filename": fname,
+                                "pause_after_ms": 280,
+                                "early_eos_suspected": False,
+                                "max_seconds_truncated": False,
+                                "min_expected_sec": 0.5,
+                                "qa": qa_dict,
+                                **wi,
+                            }
+                        )
+                atomic_json(
+                    rdir / "manifest.json",
+                    {"contract": CONTRACT, "job_id": name, "status": "complete", "takes": takes_meta, "warnings": []},
+                )
+                return rdir
+
+            import zipfile
+
+            # ch01: t0010 passes, t0020 fails (tail_drop)
+            # ch02: t0030 passes
+            # retry01: t0020 passes, t0010 regressed (high_cer)
+            ch01 = _make_run(
+                "ch01",
+                [
+                    ("t0010", 44100, {"passed": True, "reading_cer": 0.0, "flags": [], "asr_text": "ダイイチ"}),
+                    ("t0020", 22050, {"passed": False, "reading_cer": 0.6, "flags": ["tail_drop"], "asr_text": "ダイ"}),
+                ],
+            )
+            ch02 = _make_run(
+                "ch02",
+                [("t0030", 44100, {"passed": True, "reading_cer": 0.0, "flags": [], "asr_text": "ダイサン"})],
+            )
+            retry01 = _make_run(
+                "retry01",
+                [
+                    ("t0010", 44100, {"passed": False, "reading_cer": 0.5, "flags": ["high_cer"], "asr_text": "チガウ"}),
+                    ("t0020", 44100, {"passed": True, "reading_cer": 0.0, "flags": [], "asr_text": "ダイニ"}),
+                ],
+            )
+
+            # 1. Missing segment fails without --allow-missing
+            with mock.patch("sys.stderr", io.StringIO()):
+                rc_miss = yomibuta_merge.main(
+                    ["--scenario", str(sc), "--settings", str(st), "--runs", str(ch01), "--out", str(tmp / "m_miss")]
+                )
+            self.assertEqual(rc_miss, 1)
+
+            # 2. --policy best picks ch01/t0010, retry01/t0020, ch02/t0030 -> 0 warnings!
+            out_best = tmp / "merged_best"
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_best = yomibuta_merge.main(
+                    [
+                        "--scenario", str(sc),
+                        "--settings", str(st),
+                        "--runs", str(ch01), str(ch02), str(retry01),
+                        "--out", str(out_best),
+                        "--policy", "best",
+                    ]
+                )
+            self.assertEqual(rc_best, 0)
+            mf_best = load_json(out_best / "manifest.json")
+            self.assertEqual([t["source_run_name"] for t in mf_best["takes"]], ["ch01", "retry01", "ch02"])
+            self.assertEqual([t["pause_after_ms"] for t in mf_best["takes"]], [300, 500, 200])
+            self.assertEqual(mf_best["warnings"], [])
+            self.assertTrue((out_best / "result.wav").is_file())
+            self.assertTrue((out_best / "segments.zip").is_file())
+            self.assertTrue((out_best / "plan.json").is_file())
+
+            # 3. --policy latest picks retry01/t0010 and restores W_ASR_QA_MISMATCH
+            out_latest = tmp / "merged_latest"
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                rc_lat = yomibuta_merge.main(
+                    [
+                        "--scenario", str(sc),
+                        "--settings", str(st),
+                        "--runs", str(ch01), str(ch02), str(retry01),
+                        "--out", str(out_latest),
+                        "--policy", "latest",
+                    ]
+                )
+            self.assertEqual(rc_lat, 0)
+            mf_lat = load_json(out_latest / "manifest.json")
+            self.assertEqual([t["source_run_name"] for t in mf_lat["takes"]], ["retry01", "retry01", "ch02"])
+            self.assertEqual(mf_lat["warnings"][0]["code"], "W_ASR_QA_MISMATCH")
+            self.assertEqual(mf_lat["warnings"][0]["segment_id"], "t0010")
+
+    def test_asmr_filler_relaxation_and_tail_drop_auto_repair(self):
+        # 1. strip_asmr_fillers removes standalone breath/lip fillers without corrupting real lexical words
+        self.assertEqual(
+            asr_qa.strip_asmr_fillers("んっ、ふぁっ、はぁっ……あんしんして、ふあんはないよ。"),
+            "、、……あんしんして、ふあんはないよ。",
+        )
+
+        # 2. asmr_relax=True passes skipped or misheard breath fillers while still catching real tail_drop
+        exp_text = "んっ、ふぁっ、はぁっ……みみたぶ、びくってしたね。"
+        ev_strict = asr_qa.evaluate_qa(exp_text, "ミミタブビクッテシタネ", asmr_relax=False, use_janome=False)
+        self.assertIn("head_drop", ev_strict["flags"])
+
+        ev_skip = asr_qa.evaluate_qa(exp_text, "ミミタブビクッテシタネ", asmr_relax=True, use_janome=False)
+        self.assertTrue(ev_skip["passed"])
+        self.assertEqual(ev_skip["reading_cer"], 0.0)
+
+        ev_misheard = asr_qa.evaluate_qa(exp_text, "コホンミミタブビクッテシタネ", asmr_relax=True, use_janome=False)
+        self.assertTrue(ev_misheard["passed"])
+        self.assertEqual(ev_misheard["reading_cer"], 0.0)
+
+        ev_real_td = asr_qa.evaluate_qa(exp_text, "ミミタブ", asmr_relax=True, use_janome=False)
+        self.assertIn("tail_drop", ev_real_td["flags"])
+
+        # 3. strip_mid_utterance_inline_tags keeps leading caption/tags and trailing tags, strips only mid tags
+        from yomibuta_cli.drama3_tags import strip_mid_utterance_inline_tags
+
+        self.assertEqual(
+            strip_mid_utterance_inline_tags("[落ち着いた女性] [耳元で][囁き]前半です。[優しく]後半です。[吐息]"),
+            "[落ち着いた女性] [耳元で][囁き]前半です。後半です。[吐息]",
+        )
+
+        # 4. _run_utterance_with_retries activates autoRepairTailDrop on attempt 3 after 2 consecutive tail_drops
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            row = {
+                "segment_id": "t0020",
+                "fingerprint": "abcdef1234567890",
+                "pause_after_ms": 400,
+                "spoken_chars": 22,
+                "qa_expected_text": "マドノソトデワツメタイアメガフリツズイテイタ",
+                "qa_inline_tags": ["[耳元で]", "[囁き]", "[吐息]"],
+                "request": {
+                    "prompt": "[耳元で][囁き]マドノソトデワ。[吐息]ツメタイアメガフリツズイテイタ。",
+                    "spoken_text": "[耳元で][囁き]マドノソトデワ。[吐息]ツメタイアメガフリツズイテイタ。",
+                    "caption": "",
+                    "voice_profile": "none",
+                    "seed": 42,
+                },
+            }
+            seen_hints: list[dict | None] = []
+
+            def fake_attempt(_attempt, _seed, tmp_wav, repair_hint=None):
+                seen_hints.append(repair_hint)
+                _make_wav(tmp_wav, frames=44100 * 4, sr=44100)
+                return "serve", False
+
+            fake_asr = mock.Mock()
+            fake_asr.inspect_wav.side_effect = [
+                {"passed": False, "asr_text": "マドノソトデワ", "reading_cer": 0.68, "flags": ["tail_drop", "high_cer"], "asr_elapsed_sec": 0.1},
+                {"passed": False, "asr_text": "マドノソトデワ", "reading_cer": 0.68, "flags": ["tail_drop", "high_cer"], "asr_elapsed_sec": 0.1},
+                {"passed": True, "asr_text": "マドノソトデワツメタイアメガフリツズイテイタ", "reading_cer": 0.0, "flags": [], "asr_elapsed_sec": 0.1},
+            ]
+            qa_opts = {**asr_qa.DEFAULT_QA_OPTIONS, "enabled": True, "autoRepairTailDrop": True, "maxAttempts": 4}
+            rec, warns = remote_worker._run_utterance_with_retries(
+                idx=1,
+                total=1,
+                row=row,
+                audio_dir=tmp,
+                sample_rate=44100,
+                max_seconds=47.55,
+                attempt_fn=fake_attempt,
+                asr_session=fake_asr,
+                qa_opts=qa_opts,
+                deadline=remote_worker.time.monotonic() + 60.0,
+            )
+            self.assertEqual(len(seen_hints), 3)
+            self.assertIsNone(seen_hints[0])
+            self.assertIsNone(seen_hints[1])
+            self.assertIsNotNone(seen_hints[2])
+            self.assertTrue(seen_hints[2]["stripped_mid_tags"])
+            self.assertNotIn("[吐息]", seen_hints[2]["prompt"])
+            self.assertTrue(seen_hints[2]["prompt"].startswith("[耳元で][囁き]"))
+            self.assertEqual(seen_hints[2]["max_pause_frames"], 54)
+            self.assertTrue(rec["qa"]["passed"])
+            self.assertTrue(rec["qa"]["auto_repaired_tail_drop"])
+            self.assertEqual(warns, [])
 
 
 if __name__ == "__main__":

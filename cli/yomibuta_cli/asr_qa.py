@@ -34,6 +34,8 @@ DEFAULT_QA_OPTIONS: dict[str, object] = {
     "cerThreshold": 0.35,
     "tailDropRatio": 0.25,
     "strict": False,
+    "asmrRelax": False,
+    "autoRepairTailDrop": True,
 }
 
 ALLOWED_ASR_DEVICES: frozenset[str] = frozenset({"cpu", "auto", "gpu"})
@@ -46,6 +48,36 @@ _EI_LONG_VOWEL_RE = re.compile(r"([エケセテネヘメレゲゼデベペェ])�
 _INT_RUN_RE = re.compile(r"\d+")
 _REPEATED_PHRASE_RE = re.compile(r"(.{4,12})\1{2,}")
 _CLAUSE_SPLIT_RE = re.compile(r"[、。！？!?,.\s　/／・()（）「」『』［］\[\]…―\-]+")
+# Punctuation/space-delimited non-lexical ASMR breath/lip/sigh fillers (stripped only when `asmrRelax=True`)
+_ASMR_FILLER_TOKENS = (
+    r"[んン]+[ぁァ]*[っッー]*",
+    r"[ふフ][ぁぅァゥ]+[っッー]*",
+    r"[はハ][ぁあァア]+[っッー]*",
+    r"[あア][ぁっーァッ]+",
+    r"(?:ちゅ|チュ)[ぷっーァプッ]*",
+    r"(?:じゅる|ジュル)[っッー]*",
+    r"(?:れろ|レロ)[っッー]*",
+    r"(?:ぺろ|ペロ)[っッー]*",
+    r"(?:くちゅ|クチュ)[っッー]*",
+)
+_ASMR_FILLER_RE = re.compile(
+    r"(?:^|(?<=[、。！？!?,.\s　「」『』()（）…―\-]))"
+    r"(?:" + "|".join(_ASMR_FILLER_TOKENS) + r")"
+    r"(?=$|[、。！？!?,.\s　「」『』()（）…―\-])"
+)
+
+
+def strip_asmr_fillers(text: str) -> str:
+    """Remove standalone punctuation/space-bounded ASMR breath/lip fillers while preserving real lexical words."""
+    if not text:
+        return ""
+    prev = text
+    for _ in range(4):
+        nxt = _ASMR_FILLER_RE.sub("", prev)
+        if nxt == prev:
+            break
+        prev = nxt
+    return prev
 
 _PHONETIC_EQUIV_TABLE = str.maketrans(
     {
@@ -365,6 +397,7 @@ def evaluate_qa(
     caption: str = "",
     cer_threshold: float = 0.35,
     tail_drop_ratio: float = 0.25,
+    asmr_relax: bool = False,
     reading_fn: Callable[[str], str] | None = None,
     use_janome: bool = True,
 ) -> dict[str, object]:
@@ -376,15 +409,32 @@ def evaluate_qa(
     m = len(hyp)
     cer = round(aln["distance"] / n, 4) if n > 0 else 0.0
 
+    # When `asmr_relax=True`, evaluate head/tail drop and CER against the lexical core (without breath/lip fillers),
+    # crediting ASR insertions up to the removed filler length budget so misheard sighs don't cause false retries.
+    eval_n = n
+    eval_aln = aln
+    eval_cer = cer
+    if asmr_relax and n > 0:
+        core_text = strip_asmr_fillers(expected_text)
+        exp_core = normalize_reading(core_text, reading_fn=reading_fn, use_janome=use_janome)
+        filler_budget = n - len(exp_core)
+        if exp_core and filler_budget > 0:
+            core_aln = align_readings(exp_core, hyp)
+            adj_dist = max(0, core_aln["distance"] - min(core_aln["insertions"], filler_budget))
+            core_cer = round(adj_dist / len(exp_core), 4)
+            eval_n = len(exp_core)
+            eval_aln = core_aln
+            eval_cer = min(cer, core_cer)
+
     flags: list[str] = []
-    if n >= 4 and m == 0:
+    if eval_n >= 4 and m == 0:
         flags.append("empty_speech")
 
-    if n >= 8 and m > 0:
-        tail_min = max(4, math.ceil(n * tail_drop_ratio))
-        if aln["tail_unmatched"] >= tail_min:
+    if eval_n >= 8 and m > 0:
+        tail_min = max(4, math.ceil(eval_n * tail_drop_ratio))
+        if eval_aln["tail_unmatched"] >= tail_min:
             flags.append("tail_drop")
-        if aln["head_unmatched"] >= 4:
+        if eval_aln["head_unmatched"] >= 4:
             flags.append("head_drop")
 
     if _has_excessive_repetition(exp, hyp):
@@ -402,11 +452,11 @@ def evaluate_qa(
             flags.append("prompt_leak")
 
     # Short interjections (<= 3 moras, e.g. "うん", "えっ") are exempt from CER threshold
-    if n >= 6:
-        if cer > cer_threshold:
+    if eval_n >= 6:
+        if eval_cer > cer_threshold:
             flags.append("high_cer")
-    elif 4 <= n <= 5:
-        if cer > max(cer_threshold, 0.50):
+    elif 4 <= eval_n <= 5:
+        if eval_cer > max(cer_threshold, 0.50):
             flags.append("high_cer")
 
     return {
@@ -414,12 +464,12 @@ def evaluate_qa(
         "asr_text": asr_text.strip(),
         "expected_reading": exp,
         "asr_reading": hyp,
-        "reading_cer": cer,
-        "substitutions": aln["substitutions"],
-        "deletions": aln["deletions"],
-        "insertions": aln["insertions"],
-        "head_unmatched": aln["head_unmatched"],
-        "tail_unmatched": aln["tail_unmatched"],
+        "reading_cer": eval_cer,
+        "substitutions": eval_aln["substitutions"],
+        "deletions": eval_aln["deletions"],
+        "insertions": eval_aln["insertions"],
+        "head_unmatched": eval_aln["head_unmatched"],
+        "tail_unmatched": eval_aln["tail_unmatched"],
         "flags": flags,
     }
 

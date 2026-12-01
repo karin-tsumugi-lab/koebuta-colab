@@ -149,6 +149,34 @@ def find_unknown_inline_tags(text: str) -> list[str]:
     return [tag for tag in INLINE_TAG_RE.findall(text) if tag not in KNOWN_DRAMA3_TAGS]
 
 
+_SPOKEN_CHAR_RE = re.compile(r"[^\s　「『（(“\"」』）)”、。！？!?,.\u2026…―\-]")
+
+
+def find_mid_utterance_inline_tags(text: str) -> list[str]:
+    """Return `[...]` tags that appear between spoken text before AND after them (high tail_drop risk on IQ3_XXS)."""
+    mid_tags: list[str] = []
+    for m in INLINE_TAG_RE.finditer(text):
+        before = INLINE_TAG_RE.sub("", text[: m.start()])
+        after = INLINE_TAG_RE.sub("", text[m.end() :])
+        if _SPOKEN_CHAR_RE.search(before) and _SPOKEN_CHAR_RE.search(after):
+            mid_tags.append(m.group(0))
+    return mid_tags
+
+
+def strip_mid_utterance_inline_tags(text: str) -> str:
+    """Remove only mid-utterance `[...]` tags while keeping leading caption/tags and trailing tags intact."""
+    parts: list[str] = []
+    last = 0
+    for m in INLINE_TAG_RE.finditer(text):
+        before = INLINE_TAG_RE.sub("", text[: m.start()])
+        after = INLINE_TAG_RE.sub("", text[m.end() :])
+        if _SPOKEN_CHAR_RE.search(before) and _SPOKEN_CHAR_RE.search(after):
+            parts.append(text[last : m.start()])
+            last = m.end()
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def find_malformed_inline_tags(text: str) -> list[str]:
     """Detect half/full-width mixed brackets (e.g. `[囁き］`) or unclosed `[` / `]`."""
     issues = _MIXED_BRACKET_RE.findall(text)

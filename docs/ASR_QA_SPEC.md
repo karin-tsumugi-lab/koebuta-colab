@@ -37,7 +37,9 @@
     "maxAttempts": 4,
     "cerThreshold": 0.35,
     "tailDropRatio": 0.25,
-    "strict": false
+    "strict": false,
+    "asmrRelax": false,
+    "autoRepairTailDrop": true
   }
 }
 ```
@@ -51,6 +53,8 @@
 | `cerThreshold` | `float` | `0.35` | `0.05〜1.0` | `high_cer` を発火させる正規化カタカナ読み CER 上限 |
 | `tailDropRatio` | `float` | `0.25` | `0.10〜0.80` | `tail_drop` を発火させる末尾連続未一致率の下限（最低 4 モーラ以上） |
 | `strict` | `bool` | `false` | `true` / `false` | 全試行不通過時にジョブを失敗終了させるか（`false` 時は最良テイク採用＋`W_ASR_QA_MISMATCH` 警告） |
+| `asmrRelax` | `bool` | `false` | `true` / `false` | ASMR 向け緩和。句読点・空白区切りの独立した吐息・リップ音フィラー（`んっ` `ふぁっ` `はぁ` `ちゅぷ` 等）を除いた語彙コアで `head_drop` / `tail_drop` / CER を評価し、誤リトライを抑制する |
+| `autoRepairTailDrop` | `bool` | `true` | `true` / `false` | Attempt 1・2 が連続して `tail_drop` になった際、Attempt 3 以降で自動的に文中 `[タグ]` を除去し CLI フォールバック時の `max_pause_frames` を `54` へ引き上げて自己修復を試みる |
 
 ---
 

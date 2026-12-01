@@ -43,7 +43,9 @@ Yomibuta は、Koebuta v3 の朗読生成パイプラインを基盤に、**`Ara
      --recover works/my_book/run01 --stop-after-download
    ```
    - 標準で **`Haas-ja-v1.0` による誤出力検知（ASR QA ガードレール）** が有効化されており、語尾切れ・無音崩壊・反復暴走・演出タグの誤読上げを自動検知してシードを変えながらリトライ選別します（詳細は [ASR QA 仕様書](docs/ASR_QA_SPEC.md)）。
-   - 部分再生成は `--ids t0010,t0040` で発話単位指定が可能です。推論途中で中断したジョブを同一 `--session`・`--job` で途中再開する場合は、上書き保護のため新しい空の `--out` フォルダー（例：`works/my_book/run01_resume`）を指定してください（遠隔に残っている検証済み発話 WAV は自動再利用されます）。
+   - 部分再生成は `--ids t0010,t0040` で発話単位指定が可能です。同一セッション上でチャプター分割や部分リテイクを連続実行する場合は、`--skip-binary-upload --skip-voice-upload` で既転送バイナリおよびキャッシュ済み `.voice.gguf` を再利用できます。
+   - チャプター分割出力やリテイク出力の統合には [cli/yomibuta_merge.py](cli/yomibuta_merge.py) を使用します（`--policy best` で QA 合格テイクを自動選別し、`result.wav` / `segments.zip` / `manifest.json` / `plan.json` を再構築）。
+   - 推論途中で中断したジョブを同一 `--session`・`--job` で途中再開する場合は、上書き保護のため新しい空の `--out` フォルダー（例：`works/my_book/run01_resume`）を指定してください（遠隔に残っている検証済み発話 WAV は自動再利用されます）。
    - 効果音・環境音のミキシングは [audio_mix/yomibuta_mix.py](audio_mix/yomibuta_mix.py)（44.1 kHz 標準対応）を使用します。
 
 ---

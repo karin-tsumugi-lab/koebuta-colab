@@ -25,6 +25,7 @@ from .drama3_tags import (
     find_forbidden_control_tokens,
     find_inline_brackets,
     find_malformed_inline_tags,
+    find_mid_utterance_inline_tags,
     find_unknown_inline_tags,
     spoken_length,
     strip_inline_tags,
@@ -329,7 +330,7 @@ def build_plan(
     for k in sorted(unknown_qa):
         error(f"qaOptions.{k}", "未対応のQAオプションです", code="E_SETTINGS")
     qa = {**DEFAULT_QA_OPTIONS, **raw_qa}
-    for bkey_qa in ("enabled", "strict"):
+    for bkey_qa in ("enabled", "strict", "asmrRelax", "autoRepairTailDrop"):
         if type(qa[bkey_qa]) is not bool:
             error(f"qaOptions.{bkey_qa}", "真偽値が必要です", code="E_SETTINGS")
     if not isinstance(qa["asrQuant"], str) or qa["asrQuant"] not in HAAS_ASR_SPECS:
@@ -590,6 +591,15 @@ def build_plan(
                     "W_UNKNOWN_INLINE_TAG",
                     "tts_text",
                     f"TAG_LIST.md にない未学習インラインタグが含まれます（読み崩れの原因になります）: {unknown_tags}",
+                    sid,
+                )
+            mid_tags = find_mid_utterance_inline_tags(resolved_text)
+            if mid_tags:
+                add(
+                    "warning",
+                    "W_MID_UTTERANCE_INLINE_TAG",
+                    "tts_text",
+                    f"文中にインラインタグが含まれます（IQ3_XXS では途中終了/tail_drop の最大要因になるため、文頭1〜2個のみに絞り演技変化点でセグメント分割を推奨）: {mid_tags}",
                     sid,
                 )
         else:
