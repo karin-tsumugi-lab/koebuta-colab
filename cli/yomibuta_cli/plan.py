@@ -88,11 +88,16 @@ DEFAULT_ENGINE_OPTIONS = {
     "max_seconds": 47.55,
     "max_pause_frames": 36,
     "experts_on_cpu": False,
-    "moe_cache_mib": 10240,
-    "ncmoe": None,
     "repetition_penalty": None,
     "sglang_pip_spec": DEFAULT_SGLANG_PIP_SPEC,
 }
+
+LLAMA_CPP_ENGINE_OPTIONS = {
+    "moe_cache_mib": 10240,
+    "ncmoe": None,
+}
+
+ALLOWED_ENGINE_OPTION_KEYS = set(DEFAULT_ENGINE_OPTIONS) | set(LLAMA_CPP_ENGINE_OPTIONS)
 
 DEFAULT_SETTINGS = {
     "title": "新しい朗読",
@@ -297,6 +302,8 @@ def build_plan(
         error("seed", "0〜9007199254740991の整数が必要です", code="E_SETTINGS")
     if not _is_finite_num(cfg["pause"]) or not (0 <= float(cfg["pause"]) <= 10):
         error("pause", "0〜10の有限な秒数が必要です", code="E_SETTINGS")
+    else:
+        cfg["pause"] = float(cfg["pause"])
     if cfg["blankLinePauseMs"] is not None and (type(cfg["blankLinePauseMs"]) is not int or not (0 <= cfg["blankLinePauseMs"] <= 10000)):
         error("blankLinePauseMs", "null または 0〜10000の整数(ms)が必要です", code="E_SETTINGS")
 
@@ -305,36 +312,78 @@ def build_plan(
     if not isinstance(raw_eo, dict):
         error("engineOptions", "オブジェクトが必要です", code="E_SETTINGS")
         raw_eo = {}
-    unknown_eo = set(raw_eo.keys()) - set(DEFAULT_ENGINE_OPTIONS.keys())
+    unknown_eo = set(raw_eo.keys()) - ALLOWED_ENGINE_OPTION_KEYS
     for k in sorted(unknown_eo):
         error(f"engineOptions.{k}", "未対応のエンジンオプションです", code="E_SETTINGS")
-    eo = {**DEFAULT_ENGINE_OPTIONS, **raw_eo}
+
+    is_llama_backend = cfg.get("backend") == "llama_cpp_gguf"
+    if is_llama_backend:
+        eo = {**DEFAULT_ENGINE_OPTIONS, **LLAMA_CPP_ENGINE_OPTIONS, **raw_eo}
+    else:
+        eo = {**DEFAULT_ENGINE_OPTIONS, **raw_eo}
+        if "moe_cache_mib" in raw_eo:
+            error("engineOptions.moe_cache_mib", "moe_cache_mib は backend='llama_cpp_gguf' 専用です", code="E_SETTINGS")
+            eo.pop("moe_cache_mib", None)
+        if "ncmoe" in raw_eo:
+            error("engineOptions.ncmoe", "ncmoe は backend='llama_cpp_gguf' 専用です", code="E_SETTINGS")
+            eo.pop("ncmoe", None)
+
     if not _is_finite_num(eo["temperature"]) or not (0 < float(eo["temperature"]) <= 2.0):
         error("engineOptions.temperature", "0 < temperature <= 2.0 の有限数値が必要です", code="E_SETTINGS")
+    else:
+        eo["temperature"] = float(eo["temperature"])
     if not _is_finite_num(eo["top_p"]) or not (0 < float(eo["top_p"]) <= 1.0):
         error("engineOptions.top_p", "0 < top_p <= 1.0 の有限数値が必要です", code="E_SETTINGS")
+    else:
+        eo["top_p"] = float(eo["top_p"])
     if type(eo["top_k"]) is not int or not (1 <= eo["top_k"] <= 4097):
         error("engineOptions.top_k", "1〜4097の整数が必要です", code="E_SETTINGS")
     if not _is_finite_num(eo["max_seconds"]) or not (0 < float(eo["max_seconds"]) <= 95.10893424036281):
         error("engineOptions.max_seconds", "0 < max_seconds <= 95.10 の有限数値が必要です", code="E_SETTINGS")
+    else:
+        eo["max_seconds"] = float(eo["max_seconds"])
     if type(eo["max_pause_frames"]) is not int or not (1 <= eo["max_pause_frames"] <= 200):
         error("engineOptions.max_pause_frames", "1〜200の整数が必要です", code="E_SETTINGS")
+    elif is_llama_backend and "max_pause_frames" in raw_eo and raw_eo["max_pause_frames"] != DEFAULT_ENGINE_OPTIONS["max_pause_frames"]:
+        error("engineOptions.max_pause_frames", "max_pause_frames は backend='speech_cpp_gguf' 専用です", code="E_SETTINGS")
     if type(eo["experts_on_cpu"]) is not bool:
         error("engineOptions.experts_on_cpu", "真偽値が必要です", code="E_SETTINGS")
-    if type(eo["moe_cache_mib"]) is not int or not (0 <= eo["moe_cache_mib"] <= 65536):
-        error("engineOptions.moe_cache_mib", "0〜65536の整数(MiB)が必要です", code="E_SETTINGS")
-    if eo["ncmoe"] is not None and (type(eo["ncmoe"]) is not int or not (0 <= eo["ncmoe"] <= 64)):
-        error("engineOptions.ncmoe", "null または 0〜64の整数が必要です", code="E_SETTINGS")
+    elif is_llama_backend and "experts_on_cpu" in raw_eo and raw_eo["experts_on_cpu"] is not False:
+        error(
+            "engineOptions.experts_on_cpu",
+            "experts_on_cpu は backend='speech_cpp_gguf' 専用です（llama_cpp_gguf では moe_cache_mib / ncmoe を使用してください）",
+            code="E_SETTINGS",
+        )
+    if is_llama_backend:
+        if type(eo["moe_cache_mib"]) is not int or not (0 <= eo["moe_cache_mib"] <= 65536):
+            error("engineOptions.moe_cache_mib", "0〜65536の整数(MiB)が必要です", code="E_SETTINGS")
+        if eo["ncmoe"] is not None and (type(eo["ncmoe"]) is not int or not (0 <= eo["ncmoe"] <= 64)):
+            error("engineOptions.ncmoe", "null または 0〜64の整数が必要です", code="E_SETTINGS")
+        elif eo["ncmoe"] is not None:
+            if "moe_cache_mib" in raw_eo and raw_eo["moe_cache_mib"] != 0:
+                error(
+                    "engineOptions.moe_cache_mib",
+                    "ncmoe 指定時は moe_cache_mib（非0）を同時に指定できません",
+                    code="E_SETTINGS",
+                )
+            else:
+                eo["moe_cache_mib"] = 0
     rep_pen = eo.get("repetition_penalty")
     if rep_pen is not None:
-        if cfg["backend"] != "official":
-            error("engineOptions.repetition_penalty", "repetition_penalty は backend='official' 専用です", code="E_SETTINGS")
+        if cfg["backend"] not in ("official", "llama_cpp_gguf"):
+            error(
+                "engineOptions.repetition_penalty",
+                "repetition_penalty は backend='official' または 'llama_cpp_gguf' 専用です",
+                code="E_SETTINGS",
+            )
         elif not _is_finite_num(rep_pen) or not (0.5 <= float(rep_pen) <= 2.0):
             error("engineOptions.repetition_penalty", "0.5〜2.0 の有限数値が必要です", code="E_SETTINGS")
         else:
             eo["repetition_penalty"] = float(rep_pen)
     if not isinstance(eo["sglang_pip_spec"], str) or not eo["sglang_pip_spec"].strip():
         error("engineOptions.sglang_pip_spec", "空でないパッケージ指定文字列が必要です", code="E_SETTINGS")
+    elif is_llama_backend and "sglang_pip_spec" in raw_eo and raw_eo["sglang_pip_spec"] != DEFAULT_ENGINE_OPTIONS["sglang_pip_spec"]:
+        error("engineOptions.sglang_pip_spec", "sglang_pip_spec は backend='official' 専用です", code="E_SETTINGS")
     elif eo["sglang_pip_spec"].strip().startswith("-"):
         error("engineOptions.sglang_pip_spec", "ハイフン始まりのオプションは指定できません", code="E_SETTINGS")
     elif "git+" in eo["sglang_pip_spec"]:
@@ -789,6 +838,23 @@ def build_plan(
             "voice_profile": voice_profile,
             "seed": seg_seed,
         }
+        fp_payload = {
+            "contract": CONTRACT,
+            "model": cfg["ttsModel"],
+            "backend": cfg["backend"],
+            "quant": cfg.get("quant"),
+            "engine_options": eo,
+            "request": req,
+            "voice_hashes": [c["wav_sha256"] for c in normalized_voices.get(voice_profile, [])],
+            "voice_transcripts": [c["transcript"] for c in normalized_voices.get(voice_profile, [])],
+        }
+        if is_llama_backend and isinstance(cfg.get("quant"), str) and cfg["quant"] in LLAMA_GGUF_SPECS:
+            llama_spec = LLAMA_GGUF_SPECS[cfg["quant"]]
+            fp_payload["llama_gguf_hashes"] = [
+                llama_spec.get("revision"),
+                llama_spec.get("gguf_sha256"),
+                llama_spec.get("mmproj_sha256"),
+            ]
         speech_rows.append(
             {
                 "segment_id": sid,
@@ -798,18 +864,7 @@ def build_plan(
                 "qa_expected_text": strip_inline_tags(resolved_text),
                 "qa_inline_tags": find_inline_brackets(resolved_text),
                 "request": req,
-                "fingerprint": digest(
-                    {
-                        "contract": CONTRACT,
-                        "model": cfg["ttsModel"],
-                        "backend": cfg["backend"],
-                        "quant": cfg.get("quant"),
-                        "engine_options": eo,
-                        "request": req,
-                        "voice_hashes": [c["wav_sha256"] for c in normalized_voices.get(voice_profile, [])],
-                        "voice_transcripts": [c["transcript"] for c in normalized_voices.get(voice_profile, [])],
-                    }
-                ),
+                "fingerprint": digest(fp_payload),
             }
         )
 

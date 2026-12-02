@@ -17,9 +17,9 @@
 2. **表記揺れに対する寛容性（過剰リトライ防止）**
    - ルビ展開済みの期待テキスト（「つめたい」）と ASR の漢字かな交じり出力（「冷たい」）を表層文字のまま比較せず、純 Python 形態素解析器（`janome`）と数値・仮名正規化によって **発音（カタカナ）列同士で DP アライメント**を行う。
    - 3モーラ以下の極短相槌（「うん。」「えっ？」等）は CER 閾値判定から免除し、誤検知による CU 浪費を防ぐ。
-3. **両バックエンド共通・GPU VRAM 非干渉・T4 互換**
+3. **全バックエンド共通・GPU VRAM 非干渉・T4 互換**
    - `nyosegawa/speech.cpp` `v0.11.2` 公式ポータブル Linux x64 CPU バイナリ（`speech-0.11.2-linux-x64-cpu.zip`、約 6.2 MiB、AVX2/FMA/F16C、AVX-512 非依存・SHA-256 固定検証）と、`sakasegawa/Haas-ja-v1.0-GGUF`（原モデル：`third-intelligence/Haas-ja-v1.0`, Apache-2.0, 約 616M）を使用する。
-   - 既定デバイスを `cpu` とした独立常駐 `speech serve`（`POST /v1/audio/transcriptions`、異常時は `speech asr` 単発 CLI フォールバック）で駆動するため、T4（旧世代 AVX2 CPU）を含む全 Colab ランタイムで `SIGILL` なく動作し、`speech_cpp_gguf` / `official` 両バックエンドの GPU VRAM を 1 MiB も圧迫しない。
+   - 既定デバイスを `cpu` とした独立常駐 `speech serve`（`POST /v1/audio/transcriptions`、異常時は `speech asr` 単発 CLI フォールバック）で駆動するため、T4（旧世代 AVX2 CPU）を含む全 Colab ランタイムで `SIGILL` なく動作し、`speech_cpp_gguf` / `llama_cpp_gguf` / `official` の全バックエンドで GPU VRAM を 1 MiB も圧迫しない（なお `device: "auto"` / `"gpu"` 指定時は GitHub Releases の AVX2 ポータブル CUDA 版 `speech` バイナリを使用する）。
    - ※ASR 側の `--keywords` ブーストには期待文を渡さない（崩れた音声から正解語を幻聴して誤出力を見逃すのを防ぐため）。
 
 ---

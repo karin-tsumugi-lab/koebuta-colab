@@ -519,6 +519,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.skip_voice_upload and plan["settings"]["backend"] != "speech_cpp_gguf":
         print("INPUT_ERROR: --skip-voice-upload は speech_cpp_gguf（.voice.gguf キャッシュ）専用です", file=sys.stderr)
         return 2
+    if (
+        args.new
+        and plan["settings"]["backend"] == "llama_cpp_gguf"
+        and str(args.gpu or "").strip().upper() in ("T4", "P100", "V100", "A10G", "RTX3090")
+    ):
+        print(
+            f"INPUT_ERROR: backend='llama_cpp_gguf' (Q4_K_M / sm_80;89) の新規ランタイム作成 (--new) には "
+            f"--gpu L4 または --gpu A100 / G4 等を指定してください (指定値: {args.gpu!r})",
+            file=sys.stderr,
+        )
+        return 2
     try:
         identifier(args.session, "session", 60)
         identifier(args.job, "job", 60)
@@ -539,8 +550,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: 出力先フォルダーは既に存在し空ではありません（上書き保護）: {out_dir}", file=sys.stderr)
             return 1
 
+    qa_cfg = plan["settings"].get("qaOptions") or {}
+    uses_cuda_speech_bin = (plan["settings"]["backend"] == "speech_cpp_gguf") or (
+        bool(qa_cfg.get("enabled", True)) and str(qa_cfg.get("device")) in ("auto", "gpu")
+    )
     need_prebuilt_bin = (
-        (plan["settings"]["backend"] == "speech_cpp_gguf")
+        uses_cuda_speech_bin
         and (args.prebuilt_bin is not None)
         and (not args.skip_binary_upload)
     )

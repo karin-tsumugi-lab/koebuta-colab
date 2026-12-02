@@ -18,7 +18,7 @@
 
 ## 2. Colab T4 (16 GB VRAM / 2 vCPU) 実測値
 
-* **対象バイナリ**: `bin/speech_cuda13_sm75_89.gz`（CUDA 13, `sm_75;89`, SHA-256: `a2fe66e3de41eba835d48e2be650eb1f46f62ffd99a6000b8b03ea7871508b24`）
+* **計測時バイナリ**: 旧同梱 `bin/speech_cuda13_sm75_89.gz`（CUDA 13, `sm_75;89`, SHA-256: `a2fe66e3de41eba835d48e2be650eb1f46f62ffd99a6000b8b03ea7871508b24`）※現行 CLI は GitHub Releases `yomibuta-runtime-v1` の AVX2 ポータブル版 `speech_cuda13_sm75_80_86_89_avx2.gz`（SHA-256: `7b5efcde5073801d532e48858c912e5f51e2f73a3f8d356ed8e0d1db145d5ddb`）を自動取得します。
 * **モデル**: `Drama-35B-A3B-Japanese-v3-small-IQ3_XXS.gguf`（9,762,406,560 bytes）
 * **注意（ソースビルド不可）**: T4 セッション（2 vCPU）での `speech.cpp` CUDA ソースビルドは 1,200〜1,500 秒でタイムアウトするため（`spike/out_phase0/spike_report.json`, `spike/out_phase0_run2/spike_report.json`）、事前ビルド済み単体バイナリの使用を必須としています。
 
@@ -55,3 +55,16 @@
 * **VoiceClone 抽出・合成来歴**:
   * `speech voice` による `.voice.gguf` 抽出: `12.033 秒`
   * 初回 `spike_report.json` の `tts_test_2_clone` は `--voice <path>` 直接指定により `rc=1` で失敗。同一セッション上で `spike/remote_phase0_finish.py` により `--add-voice spk=... --voice spk` 形式で再実行し、`spike_sample_02_clone.wav` の生成を確認（`remote_phase0_spike.py` 本体も同形式および `clone_failed` ステータス判定へ修正済み）。
+
+---
+
+## 4. Colab L4 (`llama_cpp_gguf` / `Q4_K_M` + MoE オフロード) 実測値
+
+* **対象バイナリ**: GitHub Releases `yomibuta-runtime-v1` — `llama_server_cuda13_sm80_89_avx2.gz`（`llama.cpp` `08dc1cea`, CUDA 13 `sm_80;89`, AVX2 ポータブル, SHA-256: `6794eff7844c932b071785daa28b99297357449a06f67726c21a8da95dc02f11`）
+* **モデル**: `mradermacher/Drama-3-Japanese-GGUF`（`Drama-3-Japanese.Q4_K_M.gguf` 21.18 GB + `Drama-3-Japanese.mmproj-f16.gguf` 2.94 GB）
+* **MoE オフロード比較（L4 22.5 GiB VRAM / 53 GB RAM）**:
+  * `--cpu-moe`: `22.44 frames/s`, **RTFx `0.787`**
+  * `-ncmoe 16`: `30.55 frames/s`, vocoder 段階で VRAM 950 MiB 超過 OOM
+  * `-ncmoe 20`: `28.10 frames/s`, **RTFx `1.011`**
+  * `-ncmoe 24`: `26.10 frames/s`, **RTFx `0.933`**
+  * **`--cpu-moe --moe-cache-mib 10240`（既定採用）**: `30.49 frames/s`, **単発 RTFx `1.071`**、**常駐 `llama-server` (`POST /v1/audio/speech`) で RTFx `1.03〜1.33`**（6 発話連続テストでも語尾欠けゼロ・44.1 kHz 出力）

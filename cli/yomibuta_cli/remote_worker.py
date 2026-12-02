@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import math
 import os
 import platform
 import shutil
@@ -79,14 +80,22 @@ def _reassemble_if_chunked(target_path: Path, num_parts: int) -> None:
     if num_parts <= 0:
         return
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    with target_path.open("wb") as dst:
-        for idx in range(num_parts):
-            part_path = Path(f"{target_path}.part{idx:02d}")
-            if not part_path.is_file():
-                raise RuntimeError(f"アップロードチャンクが見つかりません: {part_path}")
-            with part_path.open("rb") as src:
-                shutil.copyfileobj(src, dst)
-            part_path.unlink(missing_ok=True)
+    part_paths = [Path(f"{target_path}.part{idx:02d}") for idx in range(num_parts)]
+    for part_path in part_paths:
+        if not part_path.is_file():
+            raise RuntimeError(f"アップロードチャンクが見つかりません: {part_path}")
+    tmp_path = target_path.with_suffix(target_path.suffix + ".part_tmp")
+    try:
+        with tmp_path.open("wb") as dst:
+            for part_path in part_paths:
+                with part_path.open("rb") as src:
+                    shutil.copyfileobj(src, dst)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    for part_path in part_paths:
+        part_path.unlink(missing_ok=True)
 
 
 def _split_for_download(src_path: Path, remote_prefix: str) -> list[dict]:
@@ -107,16 +116,24 @@ def _split_for_download(src_path: Path, remote_prefix: str) -> list[dict]:
     return chunks
 
 
-def _download_url_to_file(url: str, dest: Path, timeout_sec: float) -> None:
+def _download_url_to_file(
+    url: str,
+    dest: Path,
+    timeout_sec: float,
+    deadline: float | None = None,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_suffix(dest.suffix + ".dl")
     req = urllib.request.Request(url, headers={"User-Agent": "Yomibuta-colab/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        sock_timeout = _remaining_sec(deadline, timeout_sec) if deadline is not None else timeout_sec
+        with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"ダウンロードに失敗しました ({url}, HTTP {resp.status})")
             with tmp_path.open("wb") as out:
                 while True:
+                    if deadline is not None:
+                        _remaining_sec(deadline, timeout_sec)
                     chunk = resp.read(1024 * 1024)
                     if not chunk:
                         break
@@ -151,7 +168,7 @@ def _ensure_speech_binary(
     if not bin_gz_path.is_file():
         print(f"PROGRESS Downloading prebuilt speech binary from GitHub Releases ({PREBUILT_BINARY_NAME})...", flush=True)
         dl_timeout = _remaining_sec(deadline, 300.0) if deadline is not None else 300.0
-        _download_url_to_file(PREBUILT_BINARY_URL, bin_gz_path, dl_timeout)
+        _download_url_to_file(PREBUILT_BINARY_URL, bin_gz_path, dl_timeout, deadline=deadline)
 
     actual_gz_sha = file_hash(bin_gz_path)
     if actual_gz_sha != PREBUILT_BINARY_SHA256:
@@ -163,12 +180,15 @@ def _ensure_speech_binary(
 
     print("PROGRESS Unpacking prebuilt speech binary...", flush=True)
     tmp_bin = bin_dir / "speech.tmp"
-    with gzip.open(bin_gz_path, "rb") as src, tmp_bin.open("wb") as dst:
-        shutil.copyfileobj(src, dst)
-    tmp_bin.chmod(tmp_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    os.replace(tmp_bin, speech_bin)
-    stamp.write_text(PREBUILT_BINARY_SHA256 + "\n", encoding="utf-8")
-    bin_gz_path.unlink(missing_ok=True)
+    try:
+        with gzip.open(bin_gz_path, "rb") as src, tmp_bin.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        tmp_bin.chmod(tmp_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.replace(tmp_bin, speech_bin)
+        stamp.write_text(PREBUILT_BINARY_SHA256 + "\n", encoding="utf-8")
+    finally:
+        tmp_bin.unlink(missing_ok=True)
+        bin_gz_path.unlink(missing_ok=True)
     return speech_bin
 
 
@@ -193,7 +213,7 @@ def _ensure_llama_server_binary(runtime_root: Path, deadline: float | None = Non
     gz_path = bin_dir / LLAMA_SERVER_BINARY_NAME
     print(f"PROGRESS Downloading prebuilt llama-server binary from GitHub Releases ({LLAMA_SERVER_BINARY_NAME})...", flush=True)
     dl_timeout = _remaining_sec(deadline, 300.0) if deadline is not None else 300.0
-    _download_url_to_file(LLAMA_SERVER_BINARY_URL, gz_path, dl_timeout)
+    _download_url_to_file(LLAMA_SERVER_BINARY_URL, gz_path, dl_timeout, deadline=deadline)
     actual_sha = file_hash(gz_path)
     if actual_sha != LLAMA_SERVER_BINARY_SHA256:
         gz_path.unlink(missing_ok=True)
@@ -204,13 +224,56 @@ def _ensure_llama_server_binary(runtime_root: Path, deadline: float | None = Non
 
     print("PROGRESS Unpacking prebuilt llama-server binary...", flush=True)
     tmp_bin = bin_dir / "llama-server.tmp"
-    with gzip.open(gz_path, "rb") as src, tmp_bin.open("wb") as dst:
-        shutil.copyfileobj(src, dst)
-    tmp_bin.chmod(tmp_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    os.replace(tmp_bin, llama_bin)
-    stamp.write_text(LLAMA_SERVER_BINARY_SHA256 + "\n", encoding="utf-8")
-    gz_path.unlink(missing_ok=True)
+    try:
+        with gzip.open(gz_path, "rb") as src, tmp_bin.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        tmp_bin.chmod(tmp_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.replace(tmp_bin, llama_bin)
+        stamp.write_text(LLAMA_SERVER_BINARY_SHA256 + "\n", encoding="utf-8")
+    finally:
+        tmp_bin.unlink(missing_ok=True)
+        gz_path.unlink(missing_ok=True)
     return llama_bin
+
+
+def _check_llama_gpu_compat() -> None:
+    """Reject missing/incompatible GPUs BEFORE downloading 24.1 GB of Q4_K_M + mmproj."""
+    vram_mib = 0
+    cc_tuple: tuple[int, int] | None = None
+    try:
+        mem_out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total,compute_cap", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if mem_out.returncode == 0 and mem_out.stdout.strip():
+            first_row = [p.strip() for p in mem_out.stdout.strip().splitlines()[0].split(",")]
+            if first_row and first_row[0]:
+                vram_mib = int(first_row[0])
+            if len(first_row) >= 2 and "." in first_row[1]:
+                maj_s, min_s = first_row[1].split(".", 1)
+                cc_tuple = (int(maj_s), int(min_s))
+    except Exception:
+        cc_tuple = None
+    if cc_tuple is None:
+        raise RuntimeError(
+            "backend='llama_cpp_gguf' の実行には NVIDIA GPU (Colab L4 / A100 等) が必要です"
+            "（GPU が検出されませんでした。ランタイムのハードウェアアクセラレータ設定を確認してください）。"
+        )
+    # Prebuilt `llama_server_cuda13_sm80_89_avx2.gz` is compiled for `sm_80;89` (A100 `8.0`, L4/G4 `8.9`, H100+ via compute_89 PTX);
+    # `sm_86` (RTX 30xx / A10G) cannot execute `sm_80` SASS or forward-JIT `compute_89` PTX.
+    if cc_tuple < (8, 0) or cc_tuple == (8, 6):
+        raise RuntimeError(
+            f"backend='llama_cpp_gguf' (Q4_K_M / sm_80;89 バイナリ) は検出された GPU "
+            f"(sm_{cc_tuple[0]}{cc_tuple[1]}) に非対応です。Colab L4 (sm_89) / A100 (sm_80) / G4 等を使用するか、"
+            "T4 / sm_86 環境では backend='speech_cpp_gguf' を使用してください。"
+        )
+    if 0 < vram_mib < 20000:
+        raise RuntimeError(
+            f"backend='llama_cpp_gguf' (Q4_K_M) には 22 GB 以上の VRAM (Colab L4 / A100 等) が必要です "
+            f"(検出 VRAM: {vram_mib} MiB)。T4 等では backend='speech_cpp_gguf' を使用してください。"
+        )
 
 
 def _ensure_llama_model(runtime_root: Path, quant: str) -> tuple[Path, Path]:
@@ -223,12 +286,17 @@ def _ensure_llama_model(runtime_root: Path, quant: str) -> tuple[Path, Path]:
     mmproj_stamp = model_dir / f"{spec['mmproj_file']}.sha256"
     expected_gguf_sha = spec.get("gguf_sha256")
     expected_mmproj_sha = spec.get("mmproj_sha256")
+    revision = spec.get("revision")
 
     if (
         gguf_link.is_file()
         and mmproj_link.is_file()
-        and (not expected_gguf_sha or (gguf_stamp.is_file() and gguf_stamp.read_text(encoding="utf-8").strip() == expected_gguf_sha))
-        and (not expected_mmproj_sha or (mmproj_stamp.is_file() and mmproj_stamp.read_text(encoding="utf-8").strip() == expected_mmproj_sha))
+        and expected_gguf_sha
+        and expected_mmproj_sha
+        and gguf_stamp.is_file()
+        and gguf_stamp.read_text(encoding="utf-8").strip() == expected_gguf_sha
+        and mmproj_stamp.is_file()
+        and mmproj_stamp.read_text(encoding="utf-8").strip() == expected_mmproj_sha
     ):
         print(f"PROGRESS Reusing verified llama.cpp GGUF model: {spec['gguf_file']}", flush=True)
         return gguf_link, mmproj_link
@@ -236,14 +304,16 @@ def _ensure_llama_model(runtime_root: Path, quant: str) -> tuple[Path, Path]:
     print(f"PROGRESS Downloading llama.cpp GGUF model ({quant}): {spec['gguf_file']} + {spec['mmproj_file']}...", flush=True)
     from huggingface_hub import hf_hub_download
 
-    gguf_cached = Path(hf_hub_download(spec["repo"], spec["gguf_file"]))
-    mmproj_cached = Path(hf_hub_download(spec["repo"], spec["mmproj_file"]))
+    gguf_cached = Path(hf_hub_download(spec["repo"], spec["gguf_file"], revision=revision))
+    mmproj_cached = Path(hf_hub_download(spec["repo"], spec["mmproj_file"], revision=revision))
     if expected_gguf_sha:
+        print("PROGRESS Verifying Q4_K_M GGUF SHA-256...", flush=True)
         actual_sha = file_hash(gguf_cached)
         if actual_sha != expected_gguf_sha:
             raise RuntimeError(f"GGUFのSHA256が一致しません (期待={expected_gguf_sha}, 実体={actual_sha})")
         gguf_stamp.write_text(expected_gguf_sha + "\n", encoding="utf-8")
     if expected_mmproj_sha:
+        print("PROGRESS Verifying mmproj SHA-256...", flush=True)
         actual_m_sha = file_hash(mmproj_cached)
         if actual_m_sha != expected_mmproj_sha:
             raise RuntimeError(f"mmprojのSHA256が一致しません (期待={expected_mmproj_sha}, 実体={actual_m_sha})")
@@ -631,12 +701,12 @@ class _OfficialSglangServer:
             raise RuntimeError(
                 f"{self.model_id} (bsgemm-moe / fp8e4nv) の公式推論には Compute Capability 8.9 以上の GPU "
                 f"(Colab G4 / H100 等) が必須です (検出: sm_{cc_tuple[0]}{cc_tuple[1]})。"
-                "A100/L4/T4 では backend='speech_cpp_gguf' を使用してください。"
+                "A100/L4 では backend='llama_cpp_gguf' (Q4_K_M) または 'speech_cpp_gguf'、T4 では backend='speech_cpp_gguf' を使用してください。"
             )
         exe = self._ensure_installed(deadline)
         self.port = _find_free_port()
         tight_40gb = (self.quant != "fp8") and (0 < vram_mib <= 45000)
-        max_new_tokens = max(64, int(round(float(self.eo["max_seconds"]) * 25)))
+        max_new_tokens = min(2048, max(1, int(math.ceil(float(self.eo["max_seconds"]) * 44100.0 / 2048.0))))
         if tight_40gb:
             max_new_tokens = min(max_new_tokens, 600)
         self._max_new_tokens = max_new_tokens
@@ -699,7 +769,13 @@ class _OfficialSglangServer:
             "temperature": float(self.eo["temperature"]),
             "top_p": float(self.eo["top_p"]),
             "top_k": int(self.eo["top_k"]),
-            "max_new_tokens": int(getattr(self, "_max_new_tokens", max(64, int(round(float(self.eo["max_seconds"]) * 25))))),
+            "max_new_tokens": int(
+                getattr(
+                    self,
+                    "_max_new_tokens",
+                    min(2048, max(1, int(math.ceil(float(self.eo["max_seconds"]) * 44100.0 / 2048.0)))),
+                )
+            ),
         }
         if self.eo.get("repetition_penalty") is not None:
             body["repetition_penalty"] = float(self.eo["repetition_penalty"])
@@ -771,19 +847,23 @@ class _LlamaCppServer:
         llama_bin: Path,
         model_path: Path,
         mmproj_path: Path,
-        seed: int,
         eo: dict,
         log_path: Path,
     ):
         self.llama_bin = llama_bin
         self.model_path = model_path
         self.mmproj_path = mmproj_path
-        self.seed = seed
         self.eo = eo
         self.log_path = log_path
         self.proc: subprocess.Popen | None = None
         self._log_fh: IO[str] | None = None
         self.port: int = 0
+
+    def _max_frames(self) -> int:
+        # Drama-3 (44.1 kHz) codec produces 2048 PCM samples per frame (`44100 / 2048 = 21.5332` frames/s),
+        # bounded by the 2048-frame maximum sequence length (`95.1089s`).
+        max_sec = float(self.eo.get("max_seconds", 47.55))
+        return min(2048, max(1, int(math.ceil(max_sec * 44100.0 / 2048.0))))
 
     def build_cmd(self, port: int) -> list[str]:
         cmd = [
@@ -795,10 +875,11 @@ class _LlamaCppServer:
             "-ngl", "99",
             "--load-mode", "none",
             "--no-webui",
+            "--n-predict", str(self._max_frames()),
             "--temp", str(self.eo["temperature"]),
             "--top-p", str(self.eo["top_p"]),
             "--top-k", str(self.eo["top_k"]),
-            "--seed", str(self.seed),
+            "--seed", "-1",
         ]
         ncmoe = self.eo.get("ncmoe")
         if ncmoe is not None:
@@ -810,8 +891,11 @@ class _LlamaCppServer:
                 cmd.extend(["--moe-cache-mib", str(moe_cache)])
         return cmd
 
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
     def is_healthy(self) -> bool:
-        if self.proc is None or self.proc.poll() is not None:
+        if not self.is_alive():
             return False
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2) as resp:
@@ -840,13 +924,24 @@ class _LlamaCppServer:
         return False
 
     def synthesize(self, prompt: str, out_wav: Path, seed: int, deadline: float) -> bool:
-        if not self.is_healthy():
+        if not self.is_alive():
             return False
         llama_input = prompt if prompt.startswith("<|speaker:") else f"<|speaker:0|>{prompt}"
-        payload = {
+        # XOR-fold 53-bit seed into non-negative 31-bit int so upper-bit differences are preserved
+        # and C++ JSON int32/uint32 parsing never overflows or hits -1.
+        s_val = int(seed)
+        safe_seed = (s_val ^ (s_val >> 31)) & 0x7FFFFFFF
+        payload: dict[str, object] = {
             "input": llama_input,
             "response_format": "wav",
+            "seed": safe_seed,
+            "temperature": float(self.eo["temperature"]),
+            "top_p": float(self.eo["top_p"]),
+            "top_k": int(self.eo["top_k"]),
+            "max_frames": self._max_frames(),
         }
+        if self.eo.get("repetition_penalty") is not None:
+            payload["repetition_penalty"] = float(self.eo["repetition_penalty"])
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/v1/audio/speech",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -1060,6 +1155,7 @@ def _run_utterance_with_retries(
     asr_session: _AsrQaSession | None = None,
     qa_opts: dict | None = None,
     deadline: float = 0.0,
+    supports_pause_clamp: bool = True,
 ) -> tuple[dict, list[dict]]:
     """Shared retry + WAV format validation + early-EOS / max_seconds / Haas ASR QA across backends."""
     sid = row["segment_id"]
@@ -1088,17 +1184,26 @@ def _run_utterance_with_retries(
         try_seed = (int(req["seed"]) + attempt * 9973) % (MAX_SAFE_SEED + 1)
         repair_hint: dict | None = None
         if auto_repair_td and tail_drop_streak >= 2:
-            repaired_prompt = strip_mid_utterance_inline_tags(req["prompt"])
-            repair_hint = {
-                "prompt": repaired_prompt if repaired_prompt != req["prompt"] else req["prompt"],
-                "stripped_mid_tags": repaired_prompt != req["prompt"],
-                "max_pause_frames": 54,
-            }
-            print(
-                f"PROGRESS [{idx}/{total}] Applying tail_drop auto-repair for {sid} "
-                f"(stripped_mid_tags={repair_hint['stripped_mid_tags']}, max_pause_frames=54)...",
-                flush=True,
-            )
+            if "spoken_text" in req:
+                repaired_spoken = strip_mid_utterance_inline_tags(str(req["spoken_text"]))
+                stripped_mid = repaired_spoken != req["spoken_text"]
+                cap_str = str(req.get("caption") or "")
+                repaired_prompt = f"[{cap_str}] {repaired_spoken}" if cap_str else repaired_spoken
+            else:
+                repaired_prompt = strip_mid_utterance_inline_tags(str(req["prompt"]))
+                stripped_mid = repaired_prompt != req["prompt"]
+            if stripped_mid or supports_pause_clamp:
+                repair_hint = {
+                    "prompt": repaired_prompt if stripped_mid else req["prompt"],
+                    "stripped_mid_tags": stripped_mid,
+                }
+                if supports_pause_clamp:
+                    repair_hint["max_pause_frames"] = 54
+                print(
+                    f"PROGRESS [{idx}/{total}] Applying tail_drop auto-repair for {sid} "
+                    f"(stripped_mid_tags={stripped_mid}, max_pause_frames={repair_hint.get('max_pause_frames')})...",
+                    flush=True,
+                )
         t0 = time.monotonic()
         if attempt == 0:
             print(f"PROGRESS [{idx}/{total}] Synthesizing {sid} ({spoken_chars} chars)...", flush=True)
@@ -1394,7 +1499,10 @@ def main() -> int:
                 manifest["environment"]["sglang_omni_version"] = sgl_ver
                 manifest["environment"]["sglang_pip_spec"] = eo.get("sglang_pip_spec")
                 if qa_enabled:
-                    asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
+                    if str(qa_opts["device"]) in ("auto", "gpu"):
+                        asr_bin = _ensure_speech_binary(runtime_root, bin_gz_path, bin_parts, deadline)
+                    else:
+                        asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
                     asr_model = ensure_haas_model(runtime_root, str(qa_opts["asrQuant"]))
                     ensure_janome_installed(_remaining_sec(deadline, 180.0))
                     manifest["environment"]["asr_qa_model"] = asr_model.name
@@ -1404,6 +1512,7 @@ def main() -> int:
                 _flush_manifest()
 
                 official_restarts = 0
+                official_dead = False
                 total = len(requests)
                 for idx, row in enumerate(requests, 1):
                     sid = row["segment_id"]
@@ -1426,14 +1535,28 @@ def main() -> int:
                         tmp_wav: Path,
                         repair_hint: dict | None = None,
                     ) -> tuple[str | None, bool]:
-                        nonlocal official_restarts
+                        nonlocal official_restarts, official_dead
+                        if official_dead:
+                            raise RuntimeError("公式推論サーバーが異常終了し、再起動にも失敗しました")
+                        if official_srv.proc is None or official_srv.proc.poll() is not None:
+                            if official_restarts < 1:
+                                official_restarts += 1
+                                if not official_srv.start(deadline):
+                                    official_dead = True
+                                    raise RuntimeError("公式推論サーバーの再起動に失敗しました")
+                            else:
+                                official_dead = True
+                                raise RuntimeError("公式推論サーバーが再度異常終了しました")
                         use_prompt = str(repair_hint["prompt"]) if repair_hint and repair_hint.get("prompt") else req["prompt"]
-                        ok = official_srv.synthesize(use_prompt, clips_for_req, tmp_wav, try_seed, deadline)
-                        if ok:
+                        if official_srv.synthesize(use_prompt, clips_for_req, tmp_wav, try_seed, deadline):
                             return "official", False
-                        if not official_srv.is_healthy() and official_restarts < 1:
+                        if (official_srv.proc is None or official_srv.proc.poll() is not None) and official_restarts < 1:
                             official_restarts += 1
-                            official_srv.start(deadline)
+                            if official_srv.start(deadline):
+                                if official_srv.synthesize(use_prompt, clips_for_req, tmp_wav, try_seed, deadline):
+                                    return "official", False
+                            else:
+                                official_dead = True
                         return None, False
 
                     rec_clean, utt_warns = _run_utterance_with_retries(
@@ -1447,6 +1570,7 @@ def main() -> int:
                         asr_session=asr_session,
                         qa_opts=qa_opts,
                         deadline=deadline,
+                        supports_pause_clamp=False,
                     )
                     manifest["warnings"].extend(utt_warns)
                     saved_takes[filename] = rec_clean
@@ -1464,12 +1588,17 @@ def main() -> int:
                 for leftover in Path("/content").glob(f"yomibuta_{job_id}_voice_*.wav*"):
                     leftover.unlink(missing_ok=True)
         elif backend == "llama_cpp_gguf":
+            _check_llama_gpu_compat()
             llama_bin = _ensure_llama_server_binary(runtime_root, deadline)
+            llama_spec = LLAMA_GGUF_SPECS[settings["quant"]]
             model_path, mmproj_path = _ensure_llama_model(runtime_root, settings["quant"])
             manifest["environment"]["llama_server_binary_sha256"] = LLAMA_SERVER_BINARY_SHA256
             manifest["environment"]["gguf_file"] = model_path.name
+            manifest["environment"]["gguf_sha256"] = llama_spec.get("gguf_sha256")
             manifest["environment"]["mmproj_file"] = mmproj_path.name
-            llama_srv = _LlamaCppServer(llama_bin, model_path, mmproj_path, seed, eo, job_dir / "llama_server.log")
+            manifest["environment"]["mmproj_sha256"] = llama_spec.get("mmproj_sha256")
+            manifest["environment"]["gguf_revision"] = llama_spec.get("revision")
+            llama_srv = _LlamaCppServer(llama_bin, model_path, mmproj_path, eo, job_dir / "llama_server.log")
             asr_session = None
             try:
                 if not llama_srv.start(deadline):
@@ -1478,7 +1607,10 @@ def main() -> int:
                         tail = "\n" + llama_srv.log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
                     raise RuntimeError(f"llama-server の起動に失敗しました（ログ: {llama_srv.log_path}）{tail}")
                 if qa_enabled:
-                    asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
+                    if str(qa_opts["device"]) in ("auto", "gpu"):
+                        asr_bin = _ensure_speech_binary(runtime_root, bin_gz_path, bin_parts, deadline)
+                    else:
+                        asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
                     asr_model = ensure_haas_model(runtime_root, str(qa_opts["asrQuant"]))
                     ensure_janome_installed(_remaining_sec(deadline, 180.0))
                     manifest["environment"]["asr_qa_model"] = asr_model.name
@@ -1488,6 +1620,7 @@ def main() -> int:
                 _flush_manifest()
 
                 llama_restarts = 0
+                llama_dead = False
                 total = len(requests)
                 for idx, row in enumerate(requests, 1):
                     sid = row["segment_id"]
@@ -1509,14 +1642,28 @@ def main() -> int:
                         tmp_wav: Path,
                         repair_hint: dict | None = None,
                     ) -> tuple[str | None, bool]:
-                        nonlocal llama_restarts
+                        nonlocal llama_restarts, llama_dead
+                        if llama_dead:
+                            raise RuntimeError("llama-server が異常終了し、再起動にも失敗しました")
+                        if not llama_srv.is_alive():
+                            if llama_restarts < 1:
+                                llama_restarts += 1
+                                if not llama_srv.start(deadline):
+                                    llama_dead = True
+                                    raise RuntimeError("llama-server の再起動に失敗しました")
+                            else:
+                                llama_dead = True
+                                raise RuntimeError("llama-server が再度異常終了しました")
                         use_prompt = str(repair_hint["prompt"]) if repair_hint and repair_hint.get("prompt") else req["prompt"]
-                        ok = llama_srv.synthesize(use_prompt, tmp_wav, try_seed, deadline)
-                        if ok:
+                        if llama_srv.synthesize(use_prompt, tmp_wav, try_seed, deadline):
                             return "llama_server", False
-                        if not llama_srv.is_healthy() and llama_restarts < 1:
+                        if not llama_srv.is_alive() and llama_restarts < 1:
                             llama_restarts += 1
-                            llama_srv.start(deadline)
+                            if llama_srv.start(deadline):
+                                if llama_srv.synthesize(use_prompt, tmp_wav, try_seed, deadline):
+                                    return "llama_server", False
+                            else:
+                                llama_dead = True
                         return None, False
 
                     rec_clean, utt_warns = _run_utterance_with_retries(
@@ -1530,6 +1677,7 @@ def main() -> int:
                         asr_session=asr_session,
                         qa_opts=qa_opts,
                         deadline=deadline,
+                        supports_pause_clamp=False,
                     )
                     manifest["warnings"].extend(utt_warns)
                     saved_takes[filename] = rec_clean
@@ -1685,6 +1833,8 @@ def main() -> int:
         manifest["elapsed_total_sec"] = round(time.monotonic() - started_all, 3)
         manifest["errors"].append({"error": str(exc), "traceback": traceback.format_exc()})
     finally:
+        for idx_b in range(bin_parts):
+            Path(f"{bin_gz_path}.part{idx_b:02d}").unlink(missing_ok=True)
         _flush_manifest()
         print(f"YOMIBUTA_STATUS {manifest['status']}", flush=True)
         print(f"YOMIBUTA_MANIFEST {manifest_remote}", flush=True)

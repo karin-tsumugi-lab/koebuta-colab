@@ -20,19 +20,20 @@
 
 ---
 
-## 2. バックエンド戦略（開発テストと本番の二段構え）
+## 2. バックエンド戦略（3 段階プロファイル）
 
-Drama-3 は総パラメータ約 35B（アクティブ約 3B）の MoE モデルであり、実行環境に応じて明確に2系統のバックエンドを用意する。
+Drama-3 は総パラメータ約 35B（アクティブ約 3B）の MoE モデルであり、実行環境に応じて 3 系統のバックエンドを用意する。
 
 | プロファイル | 想定用途 | 対象 GPU（Colab） | 推論バックエンド | モデル形式 | 備考 |
 |---|---|---|---|---|---|
-| **`speech_cpp_gguf`** | **実装テスト・CU節約運用** | T4 (16GB) / L4 (24GB) | `speech.cpp`（CUDAビルド） | GGUF（CUDA 標準: `IQ3_XXS` 約9.76GB ※現行 `ggml-cuda` では `Q4_K`/`Q5_K` が FP16 オーバーフローを起こすため CUDA 実行は `IQ3_XXS` に固定） | 事前ビルド済みバイナリ（`bin/speech_cuda13_sm75_89.gz`）と常駐 `speech serve` により T4 でも実時間超えで動作（詳細は `docs/BENCHMARKS.md`） |
-| **`official`** | **本番・高品質生成** | A100 (80GB) / G4 等 | 公式推論エンジン（`fish_omni` / `sglang-omni` / `vllm-omni` 等） | 公式非量子化ウェイト（FP8 / BF16） | 大容量 GPU を使う場合、CU コスパ上あえて量子化を選ぶ理由がないため非量子化を標準とする |
+| **`speech_cpp_gguf`** | **CU節約・声クローン軽量** | T4 (16GB) / L4 (24GB) | `speech.cpp`（CUDA 13 / AVX2） | GGUF（`IQ3_XXS` 約9.76GB） | GitHub Releases `yomibuta-runtime-v1` の事前ビルド済みバイナリ（`speech_cuda13_sm75_80_86_89_avx2.gz`）と常駐 `speech serve` により T4 でも実時間超えで動作（VoiceDesign / Clone 両対応） |
+| **`llama_cpp_gguf`** | **L4 高品位・VoiceDesign** | L4 (24GB) / A100 | `llama.cpp` `llama-server`（CUDA 13 / AVX2） | GGUF（`Q4_K_M` 21.18GB + `mmproj-f16` 2.94GB） | `--load-mode none --cpu-moe --moe-cache-mib 10240` により L4 で実時間超え（RTFx 1.03〜1.33）で駆動（現在 `voiceMode: "design"` 専用） |
+| **`official`** | **本番・最高品質（公式重み）** | G4 (96GB) / H100 等 (`sm_89+`) | 公式推論エンジン（`sglang-omni`） | 公式ウェイト（`bsgemm-moe` / `fp8e4nv`） | Python 3.12 分離 venv を自動構築して公式ウェイトを直接推論 |
 
 ### 常駐モデル保持と Colab セットアップの注意点
 - **1発話ごとのモデル再ロード禁止**：9GB〜40GB のモデルを発話ごとに読み直すと実用に耐えないため、既存の `resident.py` と同様にセッション内でモデルを常駐保持する。
   - `speech.cpp` 経路では、ワーカー管理下でローカル専用（`127.0.0.1` の動的ポートまたは制御ラッパー）の `speech serve` を起動・監視し、ジョブ完了またはアンロード時に確実にプロセスを終了して CUDA コンテキストを解放する。
-- **ビルド時間対策**：Colab 新規セッションごとの `speech.cpp` CUDA ビルド時間を短縮するため、将来的にはビルド済みバイナリのキャッシュ／リリース取得（SHA256 検証付き）へ移行できる構造を `prepare.py` に持たせる。
+- **ビルド時間対策**：Colab 新規セッションごとの CUDA ビルド時間を解消するため、GitHub Releases（`yomibuta-runtime-v1`）から事前ビルド済み AVX2 ポータブルバイナリ（`speech` / `llama-server`）を SHA-256 検証付きで自動取得・キャッシュする。
 
 ---
 
@@ -159,7 +160,8 @@ Drama-3 のゼロショット／フューショット音声クローンは、**�
   - **`max_seconds`**（既定 `47.55`、範囲 `0.0 < x <= 95.10`）：自己回帰モデルの暴走・無限無音を防ぐための必須安全上限。
   - `max_pause_frames`（既定 `36`）：環境変数 `SPEECH_DRAMA3_MAX_PAUSE_FRAMES` による長無音クランプ（`18` では読点での早期 EOS 切断が起きやすいため `36` を既定とする）。
   - `experts_on_cpu`（既定 `false`）：GPU 全載せ指定（`speech.cpp` 既定は `true` のため明示的に `false` を渡す）。
-  - `repetition_penalty`（既定 `null`、範囲 `0.5〜2.0`）：`backend == "official"` 専用（`speech_cpp_gguf` ではモデル非対応のためエラー）。
+  - `moe_cache_mib`（既定 `10240`、範囲 `0〜65536`）・`ncmoe`（既定 `null`、範囲 `0〜64`）：`backend == "llama_cpp_gguf"` 専用（MoE CPU オフロード制御）。
+  - `repetition_penalty`（既定 `null`、範囲 `0.5〜2.0`）：`backend == "official"` または `"llama_cpp_gguf"` 専用（`speech_cpp_gguf` ではモデル非対応のためエラー）。
   - `sglang_pip_spec`（既定 `"sglang-omni[fishaudio]==0.2.0"`）：公式バックエンドのパッケージ固定指定（Colab Python 3.13 回避のため `uv` の Python 3.12 venv へ `protobuf>=4.21.12` オーバーライド付きで導入。なお公式重み `Aratako/Drama-3-Japanese` は `bsgemm-moe` / `fp8e4nv` 形式のため推論には `sm_89+` の `G4` または `H100` が必須）。
   - ※`cloneCaption`（トップレベル設定、既定 `false`）：`voiceMode == "clone"` 時に自由記述 `[caption]` を先頭付与すると読み誤りを誘発するため、クローン時は既定で抑制し `TAG_LIST.md` の公式インラインタグのみで演出する。
 - `sampleRate`：Drama-3 の標準 `44100` Hz 統一。
@@ -197,7 +199,7 @@ Drama-3 のゼロショット／フューショット音声クローンは、**�
 | タグ定義・v1 変換 | `cli/yomibuta_cli/drama3_tags.py` | `TAG_LIST.md` 全155タグ定義、未学習・閉じ忘れタグ検出、v1 `emotion`／絵文字→Drama-3 タグ変換 |
 | ルビ解決 | `cli/yomibuta_cli/ruby.py` | 青空文庫・なろう・カクヨム・pixiv ルビ展開、`koebuta_added_ruby`（`kana` / `surface` / `auto` 警告） |
 | 音声検査・正規化・結合 | `cli/yomibuta_cli/audio.py` | 44.1 kHz ストリーム WAV 検査（省メモリ）、発話単位アクティブ RMS 正規化、`result.wav` 結合、`segments.zip` 作成 |
-| Colab リモートワーカー | `cli/yomibuta_cli/remote_worker.py` | バイナリ展開・GGUF 検証・`.voice.gguf` 原子的抽出、常駐 `speech serve`／単発 CLI／公式 `sgl-omni` 推論、逐次状態保存・再開 |
+| Colab リモートワーカー | `cli/yomibuta_cli/remote_worker.py` | Releases バイナリ取得・GGUF 検証・`.voice.gguf` 原子的抽出、常駐 `speech serve`／単発 CLI／常駐 `llama-server` (`Q4_K_M`)／公式 `sgl-omni` 推論、逐次状態保存・再開 |
 | シナリオエディタ | `Yomibuta_Scenario_Inspector_v4.html` | ブラウザ単体動作の `schema_version: 1 / 2` 編集・検査・参照クリップ管理・CLI 用 `settings.json` エクスポート |
 | 参照音声作成キット | `voice_kit/yomibuta_voice_kit.py` | 複数シード一括試聴生成、`--adopt` による `transcript` 自動転記・`settings.json` 生成 |
 | 効果音・環境音ミキサー | `audio_mix/yomibuta_mix.py` | 44.1 kHz ステレオ合成、トゥルーピーク計測、電力重み付き TTS ゲイン、ダッキング、ループ継ぎ目クロスフェード |

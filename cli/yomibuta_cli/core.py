@@ -44,10 +44,11 @@ GGUF_SPECS = {
 LLAMA_GGUF_SPECS = {
     "Q4_K_M": {
         "repo": "mradermacher/Drama-3-Japanese-GGUF",
+        "revision": "727e8acaf85730ca91f284a02e0b754b34c36e91",
         "gguf_file": "Drama-3-Japanese.Q4_K_M.gguf",
-        "gguf_sha256": None,
+        "gguf_sha256": "85adbd9367bfcf14f43fe608f6b98221d9a1b5929d8ed7a50cc55fff90d1199d",
         "mmproj_file": "Drama-3-Japanese.mmproj-f16.gguf",
-        "mmproj_sha256": None,
+        "mmproj_sha256": "e447a3564529f9592af27a6073babd224a5e2fd20dff10d1c71c795d51d652ca",
     },
 }
 

@@ -169,15 +169,24 @@ def _adopt_seed(args: argparse.Namespace) -> int:
         if len(existing_voices) > 1:
             reading_mode = "cast"
 
+        prev_backend = prev_doc.get("backend")
+        clone_backend = "official" if prev_backend == "official" else "speech_cpp_gguf"
+        clone_quant = prev_doc.get("quant", "none") if clone_backend == "official" else "IQ3_XXS"
+        cleaned_prev = {k: v for k, v in prev_doc.items() if k not in ("backend", "quant", "baseCaption")}
+        if isinstance(cleaned_prev.get("engineOptions"), dict):
+            cleaned_prev["engineOptions"] = {
+                k: v for k, v in cleaned_prev["engineOptions"].items() if k not in ("moe_cache_mib", "ncmoe")
+            }
+
         settings_doc: dict = {
             "title": args.title or prev_doc.get("title") or "新しい朗読",
             "ttsEngine": "drama3",
             "ttsModel": "Aratako/Drama-3-Japanese",
-            "backend": "speech_cpp_gguf",
-            "quant": "IQ3_XXS",
             "sampleRate": 44100,
             "normalizeRmsDb": -18.0,
-            **prev_doc,
+            **cleaned_prev,
+            "backend": clone_backend,
+            "quant": clone_quant,
             "reading": reading_mode,
             "voiceMode": "clone",
             "cloneCaption": bool(prev_doc.get("cloneCaption", False)),
@@ -188,7 +197,6 @@ def _adopt_seed(args: argparse.Namespace) -> int:
             "seed": chosen["seed"],
             "pause": prev_doc.get("pause", 0.28),
         }
-        settings_doc.pop("baseCaption", None)
         if reading_mode == "cast":
             prev_sv = dict(prev_doc.get("speakerVoices")) if isinstance(prev_doc.get("speakerVoices"), dict) else {}
             for prof_key in existing_voices:

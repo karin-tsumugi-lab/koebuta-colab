@@ -1285,7 +1285,7 @@ class TestHaasAsrQaGuardrail(unittest.TestCase):
                 build_plan(sc, {"ttsEngine": "drama3", "qaOptions": bad_qa})
             self.assertIn("E_SETTINGS", str(ctx.exception))
 
-        # Verify yomibuta_generate uploads speech binary on backend='official' when QA is enabled, and skips when disabled
+        # Verify yomibuta_generate skips uploading CUDA speech binary on backend='official' when QA device defaults to 'cpu'
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             sc_path = tmp / "sc.json"
@@ -2070,7 +2070,7 @@ class TestReleaseDownloadAndLlamaCppBackend(unittest.TestCase):
             gz_bytes = gzip.compress(payload)
             gz_sha = hashlib.sha256(gz_bytes).hexdigest()
 
-            def fake_dl_bad(_url, dest, _timeout):
+            def fake_dl_bad(_url, dest, _timeout, deadline=None):
                 Path(dest).write_bytes(gzip.compress(b"corrupted"))
 
             with mock.patch.object(remote_worker, "PREBUILT_BINARY_SHA256", gz_sha):
@@ -2082,7 +2082,7 @@ class TestReleaseDownloadAndLlamaCppBackend(unittest.TestCase):
 
                 dl_calls: list[str] = []
 
-                def fake_dl_ok(url, dest, _timeout):
+                def fake_dl_ok(url, dest, _timeout, deadline=None):
                     dl_calls.append(url)
                     Path(dest).write_bytes(gz_bytes)
 
@@ -2120,6 +2120,50 @@ class TestReleaseDownloadAndLlamaCppBackend(unittest.TestCase):
         with self.assertRaises(PlanError):
             build_plan(scenario, {"backend": "llama_cpp_gguf", "engineOptions": {"ncmoe": 99}})
 
+        # Rejects moe_cache_mib / ncmoe (including null) on non-llama_cpp_gguf backends
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "speech_cpp_gguf", "engineOptions": {"moe_cache_mib": 8192}})
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "speech_cpp_gguf", "engineOptions": {"ncmoe": None}})
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "official", "engineOptions": {"ncmoe": 20}})
+
+        # Rejects speech.cpp / official-only overrides on llama_cpp_gguf
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "llama_cpp_gguf", "engineOptions": {"experts_on_cpu": True}})
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "llama_cpp_gguf", "engineOptions": {"max_pause_frames": 60}})
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "llama_cpp_gguf", "engineOptions": {"ncmoe": 20, "moe_cache_mib": 8192}})
+
+        # Round-trip `plan["settings"]` back into `build_plan()` across all 3 backends + ncmoe mode
+        for st_in in (
+            {"backend": "speech_cpp_gguf", "voiceMode": "design"},
+            {"backend": "llama_cpp_gguf", "voiceMode": "design"},
+            {"backend": "llama_cpp_gguf", "voiceMode": "design", "engineOptions": {"ncmoe": 20}},
+            {"backend": "official", "voiceMode": "design"},
+        ):
+            p1 = build_plan(scenario, st_in)
+            p2 = build_plan(scenario, p1["settings"])
+            self.assertEqual(p1["plan_signature"], p2["plan_signature"])
+
+        # Float vs int JSON representation produces identical plan_signature
+        p_int = build_plan(
+            scenario,
+            {"backend": "llama_cpp_gguf", "pause": 1, "engineOptions": {"temperature": 1, "top_p": 1, "max_seconds": 10}},
+        )
+        p_flt = build_plan(
+            scenario,
+            {"backend": "llama_cpp_gguf", "pause": 1.0, "engineOptions": {"temperature": 1.0, "top_p": 1.0, "max_seconds": 10.0}},
+        )
+        self.assertEqual(p_int["plan_signature"], p_flt["plan_signature"])
+
+        # Allows repetition_penalty on llama_cpp_gguf, rejects on speech_cpp_gguf
+        plan_rp = build_plan(scenario, {"backend": "llama_cpp_gguf", "engineOptions": {"repetition_penalty": 1.15}})
+        self.assertEqual(plan_rp["settings"]["engineOptions"]["repetition_penalty"], 1.15)
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "speech_cpp_gguf", "engineOptions": {"repetition_penalty": 1.15}})
+
     def test_llama_cpp_server_cmd_and_synthesize_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -2127,14 +2171,15 @@ class TestReleaseDownloadAndLlamaCppBackend(unittest.TestCase):
                 "temperature": 0.8,
                 "top_p": 0.85,
                 "top_k": 30,
+                "max_seconds": 47.55,
                 "moe_cache_mib": 10240,
                 "ncmoe": None,
+                "repetition_penalty": 1.1,
             }
             srv = remote_worker._LlamaCppServer(
                 tmp / "llama-server",
                 tmp / "model.gguf",
                 tmp / "mmproj.gguf",
-                seed=42,
                 eo=eo,
                 log_path=tmp / "srv.log",
             )
@@ -2144,13 +2189,24 @@ class TestReleaseDownloadAndLlamaCppBackend(unittest.TestCase):
             self.assertIn("--moe-cache-mib", cmd)
             self.assertIn("10240", cmd)
             self.assertNotIn("-ncmoe", cmd)
+            # Server seed must be -1 so per-request retry seeds control RNG without sticky server seed
+            seed_idx = cmd.index("--seed")
+            self.assertEqual(cmd[seed_idx + 1], "-1")
+            # 47.55s * (44100 / 2048) = 1023.896 -> ceil = 1024 frames (exact Drama-3 codec rate)
+            npred_idx = cmd.index("--n-predict")
+            self.assertEqual(cmd[npred_idx + 1], "1024")
+
+            # Short max_seconds=1.0 -> 22 frames (not clamped to 64); max_seconds=95.10 -> bounded at 2048
+            srv_short = remote_worker._LlamaCppServer(tmp / "l", tmp / "m", tmp / "mm", eo={**eo, "max_seconds": 1.0}, log_path=tmp / "s.log")
+            self.assertEqual(srv_short._max_frames(), 22)
+            srv_max = remote_worker._LlamaCppServer(tmp / "l", tmp / "m", tmp / "mm", eo={**eo, "max_seconds": 95.1089}, log_path=tmp / "s.log")
+            self.assertEqual(srv_max._max_frames(), 2048)
 
             # Explicit ncmoe replaces --cpu-moe / --moe-cache-mib
             srv_nc = remote_worker._LlamaCppServer(
                 tmp / "llama-server",
                 tmp / "model.gguf",
                 tmp / "mmproj.gguf",
-                seed=42,
                 eo={**eo, "ncmoe": 20},
                 log_path=tmp / "srv2.log",
             )
@@ -2159,7 +2215,7 @@ class TestReleaseDownloadAndLlamaCppBackend(unittest.TestCase):
             self.assertIn("20", cmd_nc)
             self.assertNotIn("--cpu-moe", cmd_nc)
 
-            # Verify synthesize prepends <|speaker:0|> and writes RIFF WAV
+            # Verify synthesize prepends <|speaker:0|>, XOR-folds 53-bit seeds without high-bit collision, and forwards caps
             captured: list[dict] = []
             wav_sample = tmp / "sample.wav"
             _make_wav(wav_sample, frames=4410, sr=44100)
@@ -2179,13 +2235,195 @@ class TestReleaseDownloadAndLlamaCppBackend(unittest.TestCase):
                 return _FakeResp()
 
             out_wav = tmp / "out.wav"
-            with mock.patch.object(srv, "is_healthy", return_value=True):
+            big_seed = 9007199254740991  # 2^53 - 1
+            with mock.patch.object(srv, "is_alive", return_value=True):
                 with mock.patch.object(remote_worker.urllib.request, "urlopen", side_effect=fake_urlopen):
-                    ok = srv.synthesize("[落ち着いた声] こんにちは", out_wav, 42, remote_worker.time.monotonic() + 60.0)
+                    ok = srv.synthesize("[落ち着いた声] こんにちは", out_wav, big_seed, remote_worker.time.monotonic() + 60.0)
+                    srv.synthesize("[落ち着いた声] こんにちは", out_wav, 1, remote_worker.time.monotonic() + 60.0)
+                    srv.synthesize("[落ち着いた声] こんにちは", out_wav, 1 + (1 << 31), remote_worker.time.monotonic() + 60.0)
             self.assertTrue(ok)
             self.assertEqual(captured[0]["input"], "<|speaker:0|>[落ち着いた声] こんにちは")
             self.assertEqual(captured[0]["response_format"], "wav")
+            self.assertEqual(captured[0]["seed"], (big_seed ^ (big_seed >> 31)) & 0x7FFFFFFF)
+            self.assertGreaterEqual(captured[0]["seed"], 0)
+            self.assertNotEqual(captured[1]["seed"], captured[2]["seed"])
+            self.assertEqual(captured[0]["max_frames"], 1024)
+            self.assertEqual(captured[0]["repetition_penalty"], 1.1)
             self.assertEqual(out_wav.read_bytes(), wav_bytes)
+
+    def test_llama_cpp_gpu_preflight_guards_host_and_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sc = tmp / "sc.json"
+            st = tmp / "st.json"
+            sc.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "speakers": {"alice": {"name": "アリス", "voice_caption": "落ち着いた声"}},
+                        "segments": [{"id": "s1", "speaker_id": "alice", "text": "テストです。"}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            st.write_text(
+                json.dumps({"ttsEngine": "drama3", "backend": "llama_cpp_gguf", "voiceMode": "design"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            # Host CLI rejects `--new` with default `--gpu T4` or `--gpu A10G` on llama_cpp_gguf (exit code 2)
+            rc = yomibuta_generate.main(
+                ["--scenario", str(sc), "--settings", str(st), "--session", "s1", "--job", "j1", "--out", str(tmp / "out1"), "--new"]
+            )
+            self.assertEqual(rc, 2)
+            rc_a10g = yomibuta_generate.main(
+                ["--scenario", str(sc), "--settings", str(st), "--session", "s1", "--job", "j1", "--out", str(tmp / "out2"), "--new", "--gpu", "A10G"]
+            )
+            self.assertEqual(rc_a10g, 2)
+
+        # Worker pre-flight check rejects CPU-only runtime, T4 (sm_75), A10G (sm_86), and <20GB VRAM; accepts A100 & L4
+        cpu_out = subprocess.CompletedProcess(["nvidia-smi"], 9, stdout="", stderr="NVIDIA-SMI has failed")
+        with mock.patch.object(remote_worker.subprocess, "run", return_value=cpu_out):
+            with self.assertRaises(RuntimeError) as ctx_cpu:
+                remote_worker._check_llama_gpu_compat()
+            self.assertIn("GPU", str(ctx_cpu.exception))
+
+        t4_out = subprocess.CompletedProcess(["nvidia-smi"], 0, stdout="15360, 7.5\n", stderr="")
+        with mock.patch.object(remote_worker.subprocess, "run", return_value=t4_out):
+            with self.assertRaises(RuntimeError) as ctx:
+                remote_worker._check_llama_gpu_compat()
+            self.assertIn("sm_75", str(ctx.exception))
+
+        sm86_out = subprocess.CompletedProcess(["nvidia-smi"], 0, stdout="24576, 8.6\n", stderr="")
+        with mock.patch.object(remote_worker.subprocess, "run", return_value=sm86_out):
+            with self.assertRaises(RuntimeError) as ctx86:
+                remote_worker._check_llama_gpu_compat()
+            self.assertIn("sm_86", str(ctx86.exception))
+
+        small_ada_out = subprocess.CompletedProcess(["nvidia-smi"], 0, stdout="16380, 8.9\n", stderr="")
+        with mock.patch.object(remote_worker.subprocess, "run", return_value=small_ada_out):
+            with self.assertRaises(RuntimeError) as ctx2:
+                remote_worker._check_llama_gpu_compat()
+            self.assertIn("VRAM", str(ctx2.exception))
+
+        for ok_stdout in ("23034, 8.9\n", "40960, 8.0\n"):
+            ok_out = subprocess.CompletedProcess(["nvidia-smi"], 0, stdout=ok_stdout, stderr="")
+            with mock.patch.object(remote_worker.subprocess, "run", return_value=ok_out):
+                remote_worker._check_llama_gpu_compat()
+
+    def test_long_caption_tail_drop_repair_and_atomic_chunk_reassembly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Atomic chunk reassembly leaves target untouched if a chunk is missing
+            target = tmp / "speech.gz"
+            (tmp / "speech.gz.part00").write_bytes(b"hello")
+            with self.assertRaises(RuntimeError):
+                remote_worker._reassemble_if_chunked(target, 2)
+            self.assertFalse(target.exists())
+
+            # 2. >120-char VoiceDesign caption preserves leading utterance tags `[耳元で][囁き]` while stripping mid `[吐息]`
+            long_caption = "落ち着いた明瞭な声の成人女性。やや低めで、ゆったりと丁寧に話す。" * 6  # > 180 chars
+            spoken = "[耳元で][囁き]窓の外では……[吐息]冷たい雨が降り続いていた。"
+            row = {
+                "segment_id": "s01",
+                "fingerprint": "abcdef1234567890",
+                "pause_after_ms": 300,
+                "spoken_chars": 20,
+                "qa_expected_text": "窓の外では冷たい雨が降り続いていた。",
+                "qa_inline_tags": ["耳元で", "囁き", "吐息"],
+                "request": {
+                    "prompt": f"[{long_caption}] {spoken}",
+                    "spoken_text": spoken,
+                    "caption": long_caption,
+                    "voice_profile": "none",
+                    "seed": 42,
+                },
+            }
+            seen_hints: list[dict | None] = []
+
+            def fake_attempt(_attempt, _seed, tmp_wav, repair_hint=None):
+                seen_hints.append(repair_hint)
+                _make_wav(tmp_wav, frames=44100 * 4, sr=44100)
+                return "llama_server", False
+
+            fake_asr = mock.Mock()
+            fake_asr.inspect_wav.side_effect = [
+                {"passed": False, "asr_text": "マドノソト", "reading_cer": 0.7, "flags": ["tail_drop", "high_cer"], "asr_elapsed_sec": 0.1},
+                {"passed": False, "asr_text": "マドノソト", "reading_cer": 0.7, "flags": ["tail_drop", "high_cer"], "asr_elapsed_sec": 0.1},
+                {"passed": True, "asr_text": "マドノソトデワツメタイアメガフリツズイテイタ", "reading_cer": 0.0, "flags": [], "asr_elapsed_sec": 0.1},
+            ]
+            qa_opts = {**asr_qa.DEFAULT_QA_OPTIONS, "enabled": True, "autoRepairTailDrop": True, "maxAttempts": 4}
+            rec, _ = remote_worker._run_utterance_with_retries(
+                idx=1,
+                total=1,
+                row=row,
+                audio_dir=tmp,
+                sample_rate=44100,
+                max_seconds=47.55,
+                attempt_fn=fake_attempt,
+                asr_session=fake_asr,
+                qa_opts=qa_opts,
+                deadline=remote_worker.time.monotonic() + 60.0,
+                supports_pause_clamp=False,
+            )
+            self.assertIsNotNone(seen_hints[2])
+            self.assertIn("[耳元で][囁き]窓の外では", seen_hints[2]["prompt"])
+            self.assertNotIn("[吐息]", seen_hints[2]["prompt"])
+            self.assertNotIn("max_pause_frames", seen_hints[2])
+            self.assertTrue(rec["qa"]["auto_repaired_tail_drop"])
+
+            # 3. When there are NO mid-utterance tags and `supports_pause_clamp=False`, no bogus repair_hint is emitted
+            clean_spoken = "[耳元で][囁き]窓の外では冷たい雨が降り続いていた。"
+            row_no_mid = {
+                **row,
+                "segment_id": "s02",
+                "request": {**row["request"], "prompt": f"[{long_caption}] {clean_spoken}", "spoken_text": clean_spoken},
+            }
+            seen_hints2: list[dict | None] = []
+            fake_asr.inspect_wav.side_effect = [
+                {"passed": False, "asr_text": "マドノソト", "reading_cer": 0.7, "flags": ["tail_drop", "high_cer"], "asr_elapsed_sec": 0.1},
+                {"passed": False, "asr_text": "マドノソト", "reading_cer": 0.7, "flags": ["tail_drop", "high_cer"], "asr_elapsed_sec": 0.1},
+                {"passed": True, "asr_text": "マドノソトデワツメタイアメガフリツズイテイタ", "reading_cer": 0.0, "flags": [], "asr_elapsed_sec": 0.1},
+            ]
+            rec2, _ = remote_worker._run_utterance_with_retries(
+                idx=1,
+                total=1,
+                row=row_no_mid,
+                audio_dir=tmp,
+                sample_rate=44100,
+                max_seconds=47.55,
+                attempt_fn=lambda _a, _s, w, repair_hint=None: (seen_hints2.append(repair_hint), _make_wav(w, frames=44100 * 4, sr=44100), ("llama_server", False))[2],
+                asr_session=fake_asr,
+                qa_opts=qa_opts,
+                deadline=remote_worker.time.monotonic() + 60.0,
+                supports_pause_clamp=False,
+            )
+            self.assertEqual(seen_hints2, [None, None, None])
+            self.assertNotIn("auto_repaired_tail_drop", rec2["qa"])
+
+            # 4. Voice Kit `--adopt --write-settings --overwrite` onto an existing `llama_cpp_gguf` settings.json produces valid clone settings
+            vk_dir = tmp / "vk_out"
+            vk_dir.mkdir()
+            cand_wav = vk_dir / "cand.wav"
+            _make_wav(cand_wav, frames=44100, sr=44100)
+            atomic_json(vk_dir / "candidates.json", {"caption": "落ち着いた声", "text": "テスト音声です。", "candidates": [{"seed": 101, "file": "cand.wav"}]})
+            existing_st = tmp / "settings.json"
+            atomic_json(existing_st, {"backend": "llama_cpp_gguf", "quant": "Q4_K_M", "voiceMode": "design", "engineOptions": {"moe_cache_mib": 10240}})
+            import importlib.util
+            vk_spec = importlib.util.spec_from_file_location("yomibuta_voice_kit", REPO_ROOT / "voice_kit" / "yomibuta_voice_kit.py")
+            vk_mod = importlib.util.module_from_spec(vk_spec)
+            vk_spec.loader.exec_module(vk_mod)
+            rc_vk = vk_mod.main(
+                ["--from-out", str(vk_dir), "--adopt", "101", "--save-to", str(tmp / "ref.wav"), "--write-settings", str(existing_st), "--profile", "alice", "--overwrite"]
+            )
+            self.assertEqual(rc_vk, 0)
+            adopted_plan = build_plan(
+                {"schema_version": 2, "speakers": {"alice": {"name": "アリス"}}, "segments": [{"id": "u1", "speaker_id": "alice", "text": "こんにちは。"}]},
+                load_json(existing_st),
+                base_dir=tmp,
+            )
+            self.assertEqual(adopted_plan["settings"]["backend"], "speech_cpp_gguf")
+            self.assertEqual(adopted_plan["settings"]["voiceMode"], "clone")
 
 
 if __name__ == "__main__":
