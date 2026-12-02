@@ -1,0 +1,30 @@
+{
+  "title": "MVP L4 Q4_K_M VoiceDesign",
+  "ttsEngine": "drama3",
+  "backend": "llama_cpp_gguf",
+  "quant": "Q4_K_M",
+  "sampleRate": 44100,
+  "normalizeRmsDb": -18.0,
+  "reading": "cast",
+  "voiceMode": "design",
+  "baseCaption": "落ち着いた明瞭な声の成人女性。やや低めで、ゆったりと丁寧に話す。",
+  "acting": true,
+  "emotion": true,
+  "narratorEmotion": true,
+  "seed": 314,
+  "pause": 0.35,
+  "engineOptions": {
+    "temperature": 0.8,
+    "top_p": 0.85,
+    "top_k": 30,
+    "max_seconds": 47.55,
+    "moe_cache_mib": 10240
+  },
+  "qaOptions": {
+    "enabled": true,
+    "asrQuant": "Q8_0",
+    "device": "cpu",
+    "maxAttempts": 4,
+    "autoRepairTailDrop": true
+  }
+}

@@ -460,8 +460,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, help="New local output directory")
     parser.add_argument("--new", action="store_true", help="Create a new Colab runtime")
     parser.add_argument("--gpu", default="T4", help="Colab GPU type (default: T4)")
-    parser.add_argument("--prebuilt-bin", type=Path, default=REPO_ROOT / "bin" / PREBUILT_BINARY_NAME)
-    parser.add_argument("--skip-binary-upload", action="store_true", help="Reuse prebuilt binary already on session")
+    parser.add_argument(
+        "--prebuilt-bin",
+        type=Path,
+        default=None,
+        help="Optional local prebuilt speech.cpp .gz binary (default: Colab downloads verified binary from GitHub Releases)",
+    )
+    parser.add_argument("--skip-binary-upload", action="store_true", help="Skip uploading local --prebuilt-bin (reuse cached or Release binary)")
     parser.add_argument(
         "--skip-voice-upload",
         action="store_true",
@@ -534,8 +539,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: 出力先フォルダーは既に存在し空ではありません（上書き保護）: {out_dir}", file=sys.stderr)
             return 1
 
-    need_prebuilt_bin = (plan["settings"]["backend"] == "speech_cpp_gguf") and (not args.skip_binary_upload)
+    need_prebuilt_bin = (
+        (plan["settings"]["backend"] == "speech_cpp_gguf")
+        and (args.prebuilt_bin is not None)
+        and (not args.skip_binary_upload)
+    )
     if need_prebuilt_bin:
+        assert args.prebuilt_bin is not None
         if not args.prebuilt_bin.is_file():
             print(f"ERROR: 事前ビルド済みバイナリが見つかりません: {args.prebuilt_bin}", file=sys.stderr)
             return 1

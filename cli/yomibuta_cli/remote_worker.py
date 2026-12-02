@@ -42,7 +42,13 @@ from yomibuta_cli.core import (
     DEFAULT_SAMPLE_RATE,
     DEFAULT_SGLANG_PIP_SPEC,
     GGUF_SPECS,
+    LLAMA_GGUF_SPECS,
+    LLAMA_SERVER_BINARY_NAME,
+    LLAMA_SERVER_BINARY_SHA256,
+    LLAMA_SERVER_BINARY_URL,
+    PREBUILT_BINARY_NAME,
     PREBUILT_BINARY_SHA256,
+    PREBUILT_BINARY_URL,
     atomic_json,
     digest,
     file_hash,
@@ -101,7 +107,32 @@ def _split_for_download(src_path: Path, remote_prefix: str) -> list[dict]:
     return chunks
 
 
-def _ensure_speech_binary(runtime_root: Path, bin_gz_path: Path, bin_parts: int) -> Path:
+def _download_url_to_file(url: str, dest: Path, timeout_sec: float) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(dest.suffix + ".dl")
+    req = urllib.request.Request(url, headers={"User-Agent": "Yomibuta-colab/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"ダウンロードに失敗しました ({url}, HTTP {resp.status})")
+            with tmp_path.open("wb") as out:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _ensure_speech_binary(
+    runtime_root: Path,
+    bin_gz_path: Path,
+    bin_parts: int,
+    deadline: float | None = None,
+) -> Path:
     bin_dir = runtime_root / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     speech_bin = bin_dir / "speech"
@@ -118,9 +149,13 @@ def _ensure_speech_binary(runtime_root: Path, bin_gz_path: Path, bin_parts: int)
         _reassemble_if_chunked(bin_gz_path, bin_parts)
 
     if not bin_gz_path.is_file():
-        raise RuntimeError(f"事前ビルド済みバイナリが見つかりません: {bin_gz_path}")
+        print(f"PROGRESS Downloading prebuilt speech binary from GitHub Releases ({PREBUILT_BINARY_NAME})...", flush=True)
+        dl_timeout = _remaining_sec(deadline, 300.0) if deadline is not None else 300.0
+        _download_url_to_file(PREBUILT_BINARY_URL, bin_gz_path, dl_timeout)
+
     actual_gz_sha = file_hash(bin_gz_path)
     if actual_gz_sha != PREBUILT_BINARY_SHA256:
+        bin_gz_path.unlink(missing_ok=True)
         raise RuntimeError(
             f"事前ビルド済みバイナリのSHA256が一致しません "
             f"(期待={PREBUILT_BINARY_SHA256}, 実体={actual_gz_sha})"
@@ -135,6 +170,90 @@ def _ensure_speech_binary(runtime_root: Path, bin_gz_path: Path, bin_parts: int)
     stamp.write_text(PREBUILT_BINARY_SHA256 + "\n", encoding="utf-8")
     bin_gz_path.unlink(missing_ok=True)
     return speech_bin
+
+
+def _ensure_llama_server_binary(runtime_root: Path, deadline: float | None = None) -> Path:
+    bin_dir = runtime_root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    llama_bin = bin_dir / "llama-server"
+    stamp = bin_dir / "llama-server.sha256"
+
+    if (
+        llama_bin.is_file()
+        and stamp.is_file()
+        and LLAMA_SERVER_BINARY_SHA256
+        and stamp.read_text(encoding="utf-8").strip() == LLAMA_SERVER_BINARY_SHA256
+    ):
+        print("PROGRESS Reusing verified prebuilt llama-server binary.", flush=True)
+        return llama_bin
+
+    if not LLAMA_SERVER_BINARY_SHA256:
+        raise RuntimeError("LLAMA_SERVER_BINARY_SHA256 が未設定です（GitHub Releases バイナリの確定が必要です）")
+
+    gz_path = bin_dir / LLAMA_SERVER_BINARY_NAME
+    print(f"PROGRESS Downloading prebuilt llama-server binary from GitHub Releases ({LLAMA_SERVER_BINARY_NAME})...", flush=True)
+    dl_timeout = _remaining_sec(deadline, 300.0) if deadline is not None else 300.0
+    _download_url_to_file(LLAMA_SERVER_BINARY_URL, gz_path, dl_timeout)
+    actual_sha = file_hash(gz_path)
+    if actual_sha != LLAMA_SERVER_BINARY_SHA256:
+        gz_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"llama-server バイナリのSHA256が一致しません "
+            f"(期待={LLAMA_SERVER_BINARY_SHA256}, 実体={actual_sha})"
+        )
+
+    print("PROGRESS Unpacking prebuilt llama-server binary...", flush=True)
+    tmp_bin = bin_dir / "llama-server.tmp"
+    with gzip.open(gz_path, "rb") as src, tmp_bin.open("wb") as dst:
+        shutil.copyfileobj(src, dst)
+    tmp_bin.chmod(tmp_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    os.replace(tmp_bin, llama_bin)
+    stamp.write_text(LLAMA_SERVER_BINARY_SHA256 + "\n", encoding="utf-8")
+    gz_path.unlink(missing_ok=True)
+    return llama_bin
+
+
+def _ensure_llama_model(runtime_root: Path, quant: str) -> tuple[Path, Path]:
+    spec = LLAMA_GGUF_SPECS[quant]
+    model_dir = runtime_root / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    gguf_link = model_dir / spec["gguf_file"]
+    mmproj_link = model_dir / spec["mmproj_file"]
+    gguf_stamp = model_dir / f"{spec['gguf_file']}.sha256"
+    mmproj_stamp = model_dir / f"{spec['mmproj_file']}.sha256"
+    expected_gguf_sha = spec.get("gguf_sha256")
+    expected_mmproj_sha = spec.get("mmproj_sha256")
+
+    if (
+        gguf_link.is_file()
+        and mmproj_link.is_file()
+        and (not expected_gguf_sha or (gguf_stamp.is_file() and gguf_stamp.read_text(encoding="utf-8").strip() == expected_gguf_sha))
+        and (not expected_mmproj_sha or (mmproj_stamp.is_file() and mmproj_stamp.read_text(encoding="utf-8").strip() == expected_mmproj_sha))
+    ):
+        print(f"PROGRESS Reusing verified llama.cpp GGUF model: {spec['gguf_file']}", flush=True)
+        return gguf_link, mmproj_link
+
+    print(f"PROGRESS Downloading llama.cpp GGUF model ({quant}): {spec['gguf_file']} + {spec['mmproj_file']}...", flush=True)
+    from huggingface_hub import hf_hub_download
+
+    gguf_cached = Path(hf_hub_download(spec["repo"], spec["gguf_file"]))
+    mmproj_cached = Path(hf_hub_download(spec["repo"], spec["mmproj_file"]))
+    if expected_gguf_sha:
+        actual_sha = file_hash(gguf_cached)
+        if actual_sha != expected_gguf_sha:
+            raise RuntimeError(f"GGUFのSHA256が一致しません (期待={expected_gguf_sha}, 実体={actual_sha})")
+        gguf_stamp.write_text(expected_gguf_sha + "\n", encoding="utf-8")
+    if expected_mmproj_sha:
+        actual_m_sha = file_hash(mmproj_cached)
+        if actual_m_sha != expected_mmproj_sha:
+            raise RuntimeError(f"mmprojのSHA256が一致しません (期待={expected_mmproj_sha}, 実体={actual_m_sha})")
+        mmproj_stamp.write_text(expected_mmproj_sha + "\n", encoding="utf-8")
+
+    for link, target in ((gguf_link, gguf_cached), (mmproj_link, mmproj_cached)):
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        os.symlink(target, link)
+    return gguf_link, mmproj_link
 
 
 def _ensure_gguf_model(runtime_root: Path, quant: str) -> Path:
@@ -644,6 +763,140 @@ class _OfficialSglangServer:
             self._log_fh = None
 
 
+class _LlamaCppServer:
+    """Resident `llama-server` for Drama-3-Japanese GGUF (Q4_K_M) VoiceDesign with MoE offload."""
+
+    def __init__(
+        self,
+        llama_bin: Path,
+        model_path: Path,
+        mmproj_path: Path,
+        seed: int,
+        eo: dict,
+        log_path: Path,
+    ):
+        self.llama_bin = llama_bin
+        self.model_path = model_path
+        self.mmproj_path = mmproj_path
+        self.seed = seed
+        self.eo = eo
+        self.log_path = log_path
+        self.proc: subprocess.Popen | None = None
+        self._log_fh: IO[str] | None = None
+        self.port: int = 0
+
+    def build_cmd(self, port: int) -> list[str]:
+        cmd = [
+            str(self.llama_bin),
+            "-m", str(self.model_path),
+            "-mm", str(self.mmproj_path),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "-ngl", "99",
+            "--load-mode", "none",
+            "--no-webui",
+            "--temp", str(self.eo["temperature"]),
+            "--top-p", str(self.eo["top_p"]),
+            "--top-k", str(self.eo["top_k"]),
+            "--seed", str(self.seed),
+        ]
+        ncmoe = self.eo.get("ncmoe")
+        if ncmoe is not None:
+            cmd.extend(["-ncmoe", str(int(ncmoe))])
+        else:
+            cmd.append("--cpu-moe")
+            moe_cache = int(self.eo.get("moe_cache_mib", 10240))
+            if moe_cache > 0:
+                cmd.extend(["--moe-cache-mib", str(moe_cache)])
+        return cmd
+
+    def is_healthy(self) -> bool:
+        if self.proc is None or self.proc.poll() is not None:
+            return False
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def start(self, deadline: float, startup_timeout: float = 300.0) -> bool:
+        self.stop()
+        self.port = _find_free_port()
+        cmd = self.build_cmd(self.port)
+        print(f"PROGRESS Starting resident llama-server on 127.0.0.1:{self.port}...", flush=True)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_fh = self.log_path.open("a", encoding="utf-8")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=self._log_fh, text=True)
+        wait_until = time.monotonic() + _remaining_sec(deadline, startup_timeout)
+        while time.monotonic() < wait_until:
+            if self.proc.poll() is not None:
+                self.stop()
+                return False
+            if self.is_healthy():
+                print("PROGRESS Resident llama-server is ready.", flush=True)
+                return True
+            time.sleep(0.5)
+        self.stop()
+        return False
+
+    def synthesize(self, prompt: str, out_wav: Path, seed: int, deadline: float) -> bool:
+        if not self.is_healthy():
+            return False
+        llama_input = prompt if prompt.startswith("<|speaker:") else f"<|speaker:0|>{prompt}"
+        payload = {
+            "input": llama_input,
+            "response_format": "wav",
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/v1/audio/speech",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=_remaining_sec(deadline, 300.0)) as resp:
+                if resp.status != 200:
+                    return False
+                raw = resp.read()
+            if not raw.startswith(b"RIFF"):
+                return False
+            out_wav.write_bytes(raw)
+            return True
+        except _DeadlineExceeded:
+            raise
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:800]
+            except Exception:
+                pass
+            print(f"WARNING llama-server HTTP {exc.code}: {err_body}", flush=True)
+            return False
+        except Exception as exc:
+            print(f"WARNING llama-server request failed ({exc}).", flush=True)
+            return False
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    try:
+                        self.proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+            self.proc = None
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
+
+
 def _synthesize_cli(
     speech_bin: Path,
     model_path: Path,
@@ -1019,7 +1272,7 @@ def main() -> int:
     nonce = os.environ.get("YOMIBUTA_REMOTE_NONCE", "")
     plan_path = Path(os.environ.get("YOMIBUTA_REMOTE_PLAN", str(job_dir / "plan.json")))
     plan_parts = int(os.environ.get("YOMIBUTA_REMOTE_PLAN_PARTS", "0") or "0")
-    bin_gz_path = Path(os.environ.get("YOMIBUTA_REMOTE_BIN_GZ", str(runtime_root / "speech_cuda13_sm75_89.gz")))
+    bin_gz_path = Path(os.environ.get("YOMIBUTA_REMOTE_BIN_GZ", str(runtime_root / PREBUILT_BINARY_NAME)))
     bin_parts = int(os.environ.get("YOMIBUTA_REMOTE_BIN_PARTS", "0") or "0")
     voice_parts_map = json.loads(os.environ.get("YOMIBUTA_REMOTE_VOICE_PARTS", "{}") or "{}")
     manifest_remote = Path(os.environ.get("YOMIBUTA_REMOTE_MANIFEST", f"/content/yomibuta_{job_id}_manifest.json"))
@@ -1210,14 +1463,95 @@ def main() -> int:
                         Path(c["local_wav"]).unlink(missing_ok=True)
                 for leftover in Path("/content").glob(f"yomibuta_{job_id}_voice_*.wav*"):
                     leftover.unlink(missing_ok=True)
+        elif backend == "llama_cpp_gguf":
+            llama_bin = _ensure_llama_server_binary(runtime_root, deadline)
+            model_path, mmproj_path = _ensure_llama_model(runtime_root, settings["quant"])
+            manifest["environment"]["llama_server_binary_sha256"] = LLAMA_SERVER_BINARY_SHA256
+            manifest["environment"]["gguf_file"] = model_path.name
+            manifest["environment"]["mmproj_file"] = mmproj_path.name
+            llama_srv = _LlamaCppServer(llama_bin, model_path, mmproj_path, seed, eo, job_dir / "llama_server.log")
+            asr_session = None
+            try:
+                if not llama_srv.start(deadline):
+                    tail = ""
+                    if llama_srv.log_path.is_file():
+                        tail = "\n" + llama_srv.log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    raise RuntimeError(f"llama-server の起動に失敗しました（ログ: {llama_srv.log_path}）{tail}")
+                if qa_enabled:
+                    asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
+                    asr_model = ensure_haas_model(runtime_root, str(qa_opts["asrQuant"]))
+                    ensure_janome_installed(_remaining_sec(deadline, 180.0))
+                    manifest["environment"]["asr_qa_model"] = asr_model.name
+                    manifest["environment"]["asr_qa_device"] = str(qa_opts["device"])
+                    asr_session = _AsrQaSession(asr_bin, asr_model, qa_opts, job_dir / "haas_asr_serve.log")
+                    asr_session.start(deadline)
+                _flush_manifest()
+
+                llama_restarts = 0
+                total = len(requests)
+                for idx, row in enumerate(requests, 1):
+                    sid = row["segment_id"]
+                    filename = f"{sid}_{row['fingerprint'][:12]}.wav"
+                    out_wav = audio_dir / filename
+                    if filename in saved_takes:
+                        print(f"PROGRESS [{idx}/{total}] Reusing verified {sid}.", flush=True)
+                        rec = {**saved_takes[filename], "mode": "reused", "pause_after_ms": int(row["pause_after_ms"])}
+                        _restore_take_warnings(rec, manifest["warnings"])
+                        takes.append({**rec, "path": str(out_wav)})
+                        manifest["takes"].append(rec)
+                        continue
+
+                    req = row["request"]
+
+                    def _llama_attempt(
+                        _attempt: int,
+                        try_seed: int,
+                        tmp_wav: Path,
+                        repair_hint: dict | None = None,
+                    ) -> tuple[str | None, bool]:
+                        nonlocal llama_restarts
+                        use_prompt = str(repair_hint["prompt"]) if repair_hint and repair_hint.get("prompt") else req["prompt"]
+                        ok = llama_srv.synthesize(use_prompt, tmp_wav, try_seed, deadline)
+                        if ok:
+                            return "llama_server", False
+                        if not llama_srv.is_healthy() and llama_restarts < 1:
+                            llama_restarts += 1
+                            llama_srv.start(deadline)
+                        return None, False
+
+                    rec_clean, utt_warns = _run_utterance_with_retries(
+                        idx=idx,
+                        total=total,
+                        row=row,
+                        audio_dir=audio_dir,
+                        sample_rate=sample_rate,
+                        max_seconds=max_seconds,
+                        attempt_fn=_llama_attempt,
+                        asr_session=asr_session,
+                        qa_opts=qa_opts,
+                        deadline=deadline,
+                    )
+                    manifest["warnings"].extend(utt_warns)
+                    saved_takes[filename] = rec_clean
+                    atomic_json(takes_state_path, saved_takes)
+                    takes.append({**rec_clean, "path": str(out_wav)})
+                    manifest["takes"].append(rec_clean)
+                    _flush_manifest()
+            finally:
+                llama_srv.stop()
+                if asr_session is not None:
+                    asr_session.stop()
         else:
-            speech_bin = _ensure_speech_binary(runtime_root, bin_gz_path, bin_parts)
+            speech_bin = _ensure_speech_binary(runtime_root, bin_gz_path, bin_parts, deadline)
             model_path = _ensure_gguf_model(runtime_root, settings["quant"])
             manifest["environment"]["speech_binary_sha256"] = PREBUILT_BINARY_SHA256
             manifest["environment"]["gguf_file"] = model_path.name
             asr_session = None
             if qa_enabled:
-                asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
+                if str(qa_opts["device"]) in ("auto", "gpu"):
+                    asr_bin = speech_bin
+                else:
+                    asr_bin = ensure_asr_speech_binary(runtime_root, lambda cap: _remaining_sec(deadline, cap))
                 asr_model = ensure_haas_model(runtime_root, str(qa_opts["asrQuant"]))
                 ensure_janome_installed(_remaining_sec(deadline, 180.0))
                 manifest["environment"]["asr_qa_model"] = asr_model.name

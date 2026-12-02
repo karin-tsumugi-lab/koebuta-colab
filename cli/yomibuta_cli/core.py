@@ -10,8 +10,19 @@ from pathlib import Path
 
 CONTRACT = "yomibuta-drama3-v1"
 
-PREBUILT_BINARY_NAME = "speech_cuda13_sm75_89.gz"
-PREBUILT_BINARY_SHA256 = "a2fe66e3de41eba835d48e2be650eb1f46f62ffd99a6000b8b03ea7871508b24"
+PREBUILT_BINARY_NAME = "speech_cuda13_sm75_80_86_89_avx2.gz"
+PREBUILT_BINARY_URL = (
+    "https://github.com/karin-tsumugi-lab/koebuta-colab/releases/download/"
+    "yomibuta-runtime-v1/speech_cuda13_sm75_80_86_89_avx2.gz"
+)
+PREBUILT_BINARY_SHA256 = "7b5efcde5073801d532e48858c912e5f51e2f73a3f8d356ed8e0d1db145d5ddb"
+
+LLAMA_SERVER_BINARY_NAME = "llama_server_cuda13_sm80_89_avx2.gz"
+LLAMA_SERVER_BINARY_URL = (
+    "https://github.com/karin-tsumugi-lab/koebuta-colab/releases/download/"
+    "yomibuta-runtime-v1/llama_server_cuda13_sm80_89_avx2.gz"
+)
+LLAMA_SERVER_BINARY_SHA256 = "6794eff7844c932b071785daa28b99297357449a06f67726c21a8da95dc02f11"
 
 DEFAULT_MODEL = "Aratako/Drama-3-Japanese"
 DEFAULT_BACKEND = "speech_cpp_gguf"
@@ -27,6 +38,16 @@ GGUF_SPECS = {
         "gguf_file": "Drama-35B-A3B-Japanese-v3-small-IQ3_XXS.gguf",
         "gguf_sha256": "98edad9311a64ea07524f54f24d6d6db77055a3fe7233f24d3bd4351626d9338",
         "sidecar_file": "Drama-35B-A3B-Japanese-v3-small-IQ3_XXS.gguf.json",
+    },
+}
+
+LLAMA_GGUF_SPECS = {
+    "Q4_K_M": {
+        "repo": "mradermacher/Drama-3-Japanese-GGUF",
+        "gguf_file": "Drama-3-Japanese.Q4_K_M.gguf",
+        "gguf_sha256": None,
+        "mmproj_file": "Drama-3-Japanese.mmproj-f16.gguf",
+        "mmproj_sha256": None,
     },
 }
 

@@ -16,6 +16,7 @@ from .core import (
     DEFAULT_SGLANG_PIP_SPEC,
     GGUF_SPECS,
     HAAS_ASR_SPECS,
+    LLAMA_GGUF_SPECS,
     digest,
     identifier,
 )
@@ -87,6 +88,8 @@ DEFAULT_ENGINE_OPTIONS = {
     "max_seconds": 47.55,
     "max_pause_frames": 36,
     "experts_on_cpu": False,
+    "moe_cache_mib": 10240,
+    "ncmoe": None,
     "repetition_penalty": None,
     "sglang_pip_spec": DEFAULT_SGLANG_PIP_SPEC,
 }
@@ -242,13 +245,26 @@ def build_plan(
     cfg = {**DEFAULT_SETTINGS, **settings}
     if "quant" not in settings and cfg.get("backend") == "official":
         cfg["quant"] = "none"
+    elif "quant" not in settings and cfg.get("backend") == "llama_cpp_gguf":
+        cfg["quant"] = "Q4_K_M"
     if cfg["ttsEngine"] != "drama3":
         error("ttsEngine", "Yomibutaでは ttsEngine='drama3' のみ対応しています", code="E_SETTINGS")
-    if not isinstance(cfg["backend"], str) or cfg["backend"] not in ("speech_cpp_gguf", "official"):
-        error("backend", f"backend は 'speech_cpp_gguf' または 'official' を指定してください: {cfg['backend']!r}", code="E_SETTINGS")
+    if not isinstance(cfg["backend"], str) or cfg["backend"] not in ("speech_cpp_gguf", "llama_cpp_gguf", "official"):
+        error(
+            "backend",
+            f"backend は 'speech_cpp_gguf' / 'llama_cpp_gguf' / 'official' を指定してください: {cfg['backend']!r}",
+            code="E_SETTINGS",
+        )
     elif cfg["backend"] == "speech_cpp_gguf":
         if not isinstance(cfg["quant"], str) or cfg["quant"] not in GGUF_SPECS:
             error("quant", f"未対応の量子化です: {cfg['quant']!r} (対応: {sorted(GGUF_SPECS)})", code="E_SETTINGS")
+    elif cfg["backend"] == "llama_cpp_gguf":
+        if not isinstance(cfg["quant"], str) or cfg["quant"] not in LLAMA_GGUF_SPECS:
+            error(
+                "quant",
+                f"backend='llama_cpp_gguf' で未対応の量子化です: {cfg['quant']!r} (対応: {sorted(LLAMA_GGUF_SPECS)})",
+                code="E_SETTINGS",
+            )
     else:
         qval = cfg.get("quant")
         if qval is not None and (not isinstance(qval, str) or qval not in ("none", "bf16", "fp8")):
@@ -266,6 +282,12 @@ def build_plan(
         error("reading", "'shared' または 'cast' を指定してください", code="E_SETTINGS")
     if not isinstance(cfg["voiceMode"], str) or cfg["voiceMode"] not in ("design", "clone"):
         error("voiceMode", "'design' または 'clone' を指定してください", code="E_SETTINGS")
+    elif cfg.get("backend") == "llama_cpp_gguf" and cfg["voiceMode"] == "clone":
+        error(
+            "voiceMode",
+            "backend='llama_cpp_gguf' は現在 voiceMode='design'（VoiceDesign）のみ対応しています。声クローンには speech_cpp_gguf または official を使用してください",
+            code="E_SETTINGS",
+        )
     for bkey in ("acting", "cloneCaption", "emotion", "narratorEmotion"):
         if type(cfg[bkey]) is not bool:
             error(bkey, "真偽値が必要です", code="E_SETTINGS")
@@ -299,6 +321,10 @@ def build_plan(
         error("engineOptions.max_pause_frames", "1〜200の整数が必要です", code="E_SETTINGS")
     if type(eo["experts_on_cpu"]) is not bool:
         error("engineOptions.experts_on_cpu", "真偽値が必要です", code="E_SETTINGS")
+    if type(eo["moe_cache_mib"]) is not int or not (0 <= eo["moe_cache_mib"] <= 65536):
+        error("engineOptions.moe_cache_mib", "0〜65536の整数(MiB)が必要です", code="E_SETTINGS")
+    if eo["ncmoe"] is not None and (type(eo["ncmoe"]) is not int or not (0 <= eo["ncmoe"] <= 64)):
+        error("engineOptions.ncmoe", "null または 0〜64の整数が必要です", code="E_SETTINGS")
     rep_pen = eo.get("repetition_penalty")
     if rep_pen is not None:
         if cfg["backend"] != "official":

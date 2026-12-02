@@ -8,7 +8,8 @@ Yomibuta は、Koebuta v3 の朗読生成パイプラインを基盤に、**`Ara
 
 | モード | 設定 (`backend` / `quant`) | 推奨 Colab GPU | 特徴 |
 |---|---|---|---|
-| **CU 節約・テスト／実用軽量** | `speech_cpp_gguf` / `IQ3_XXS` | **T4 (16 GB)** / L4 | 同梱の事前ビルド済み単体バイナリ（`bin/speech_cuda13_sm75_89.gz`）により **0 秒ビルド**。常駐 `speech serve` での発話合成は **T4 で RTFx 1.07〜1.41**、**L4 で合成部 RTFx 約 1.9**（初回 GGUF 取得・モデルロード除く。単発コールド CLI 等の内訳は [実測ベンチマーク](docs/BENCHMARKS.md) 参照） |
+| **CU 節約・テスト／声クローン軽量** | `speech_cpp_gguf` / `IQ3_XXS` | **T4 (16 GB)** / L4 | GitHub Releases（`yomibuta-runtime-v1`）の事前ビルド済み AVX2 ポータブル CUDA バイナリ（`speech_cuda13_sm75_80_86_89_avx2.gz`）を Colab 側で SHA-256 検証付き自動取得（**0 秒ビルド**）。常駐 `speech serve` で **T4 RTFx 1.07〜1.41**、**L4 約 1.9**。VoiceDesign / Voice Cloning 両対応（詳細は [実測ベンチマーク](docs/BENCHMARKS.md)） |
+| **L4 高品位・VoiceDesign** | `llama_cpp_gguf` / `Q4_K_M` | **L4 (24 GB)** / A100 | GitHub Releases の事前ビルド済み `llama-server`（CUDA `sm_80;89` / AVX2）＋ `mradermacher/Drama-3-Japanese-GGUF`（`Q4_K_M` + `mmproj-f16`）を `--cpu-moe --moe-cache-mib 10240` で常駐駆動。**L4 で RTFx 1.03〜1.33**（実時間超え）、量子化ザラつき・間延びを抑えた高品位音声（現在 `voiceMode: "design"` 専用） |
 | **本番・最高品質（公式重み）** | `official` / `none` | **G4 (96 GB)** / H100 等 (`sm_89+`) | `sglang-omni`（Python 3.12 分離 venv 自動構築）で `Aratako/Drama-3-Japanese` 公式重み（`bsgemm-moe` / `fp8e4nv`）を直接推論（※Ampere 世代の A100 `sm_80` は `fp8e4nv` 非対応のため GGUF 経路を使用） |
 
 ---

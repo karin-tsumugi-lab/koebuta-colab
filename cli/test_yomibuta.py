@@ -2057,5 +2057,136 @@ class TestProductionReportImprovements(unittest.TestCase):
             self.assertEqual(warns, [])
 
 
+class TestReleaseDownloadAndLlamaCppBackend(unittest.TestCase):
+    def test_ensure_speech_binary_downloads_from_release_and_verifies_sha256(self) -> None:
+        import gzip
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            runtime_root = tmp / "runtime"
+            bin_gz_path = tmp / "speech.gz"
+            payload = b"#!/bin/sh\necho fake-speech\n"
+            gz_bytes = gzip.compress(payload)
+            gz_sha = hashlib.sha256(gz_bytes).hexdigest()
+
+            def fake_dl_bad(_url, dest, _timeout):
+                Path(dest).write_bytes(gzip.compress(b"corrupted"))
+
+            with mock.patch.object(remote_worker, "PREBUILT_BINARY_SHA256", gz_sha):
+                with mock.patch.object(remote_worker, "_download_url_to_file", side_effect=fake_dl_bad):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        remote_worker._ensure_speech_binary(runtime_root, bin_gz_path, 0)
+                    self.assertIn("SHA256", str(ctx.exception))
+                    self.assertFalse(bin_gz_path.exists())
+
+                dl_calls: list[str] = []
+
+                def fake_dl_ok(url, dest, _timeout):
+                    dl_calls.append(url)
+                    Path(dest).write_bytes(gz_bytes)
+
+                with mock.patch.object(remote_worker, "_download_url_to_file", side_effect=fake_dl_ok):
+                    exe = remote_worker._ensure_speech_binary(runtime_root, bin_gz_path, 0)
+                    self.assertTrue(exe.is_file())
+                    self.assertEqual(exe.read_bytes(), payload)
+                    self.assertEqual(len(dl_calls), 1)
+                    # Second call reuses cached unpacked binary without re-downloading
+                    exe2 = remote_worker._ensure_speech_binary(runtime_root, bin_gz_path, 0)
+                    self.assertEqual(exe2, exe)
+                    self.assertEqual(len(dl_calls), 1)
+
+    def test_llama_cpp_gguf_plan_validation_and_clone_rejection(self) -> None:
+        scenario = {
+            "schema_version": 2,
+            "speakers": {"alice": {"name": "アリス", "kind": "character", "voice_caption": "落ち着いた声"}},
+            "segments": [{"id": "s0010", "speaker_id": "alice", "text": "ご主人様、おはようございます。"}],
+        }
+        # Defaults to quant="Q4_K_M" and voiceMode="design"
+        plan = build_plan(scenario, {"backend": "llama_cpp_gguf", "voiceMode": "design"})
+        self.assertEqual(plan["settings"]["backend"], "llama_cpp_gguf")
+        self.assertEqual(plan["settings"]["quant"], "Q4_K_M")
+        self.assertEqual(plan["settings"]["engineOptions"]["moe_cache_mib"], 10240)
+        self.assertIsNone(plan["settings"]["engineOptions"]["ncmoe"])
+
+        # Rejects voiceMode="clone" cleanly on CPU
+        with self.assertRaises(PlanError) as ctx:
+            build_plan(scenario, {"backend": "llama_cpp_gguf", "voiceMode": "clone"})
+        self.assertIn("voiceMode='design'", str(ctx.exception))
+
+        # Rejects out-of-range moe_cache_mib / ncmoe
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "llama_cpp_gguf", "engineOptions": {"moe_cache_mib": -1}})
+        with self.assertRaises(PlanError):
+            build_plan(scenario, {"backend": "llama_cpp_gguf", "engineOptions": {"ncmoe": 99}})
+
+    def test_llama_cpp_server_cmd_and_synthesize_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            eo = {
+                "temperature": 0.8,
+                "top_p": 0.85,
+                "top_k": 30,
+                "moe_cache_mib": 10240,
+                "ncmoe": None,
+            }
+            srv = remote_worker._LlamaCppServer(
+                tmp / "llama-server",
+                tmp / "model.gguf",
+                tmp / "mmproj.gguf",
+                seed=42,
+                eo=eo,
+                log_path=tmp / "srv.log",
+            )
+            cmd = srv.build_cmd(8099)
+            self.assertIn("--load-mode", cmd)
+            self.assertIn("--cpu-moe", cmd)
+            self.assertIn("--moe-cache-mib", cmd)
+            self.assertIn("10240", cmd)
+            self.assertNotIn("-ncmoe", cmd)
+
+            # Explicit ncmoe replaces --cpu-moe / --moe-cache-mib
+            srv_nc = remote_worker._LlamaCppServer(
+                tmp / "llama-server",
+                tmp / "model.gguf",
+                tmp / "mmproj.gguf",
+                seed=42,
+                eo={**eo, "ncmoe": 20},
+                log_path=tmp / "srv2.log",
+            )
+            cmd_nc = srv_nc.build_cmd(8099)
+            self.assertIn("-ncmoe", cmd_nc)
+            self.assertIn("20", cmd_nc)
+            self.assertNotIn("--cpu-moe", cmd_nc)
+
+            # Verify synthesize prepends <|speaker:0|> and writes RIFF WAV
+            captured: list[dict] = []
+            wav_sample = tmp / "sample.wav"
+            _make_wav(wav_sample, frames=4410, sr=44100)
+            wav_bytes = wav_sample.read_bytes()
+
+            class _FakeResp:
+                status = 200
+                def read(self):
+                    return wav_bytes
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            def fake_urlopen(req, timeout=None):
+                captured.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            out_wav = tmp / "out.wav"
+            with mock.patch.object(srv, "is_healthy", return_value=True):
+                with mock.patch.object(remote_worker.urllib.request, "urlopen", side_effect=fake_urlopen):
+                    ok = srv.synthesize("[落ち着いた声] こんにちは", out_wav, 42, remote_worker.time.monotonic() + 60.0)
+            self.assertTrue(ok)
+            self.assertEqual(captured[0]["input"], "<|speaker:0|>[落ち着いた声] こんにちは")
+            self.assertEqual(captured[0]["response_format"], "wav")
+            self.assertEqual(out_wav.read_bytes(), wav_bytes)
+
+
 if __name__ == "__main__":
     unittest.main()
